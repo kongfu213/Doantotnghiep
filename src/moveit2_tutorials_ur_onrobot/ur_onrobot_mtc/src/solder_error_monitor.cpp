@@ -57,6 +57,51 @@ SeamLocation locate(const seam_error::Reference& ref, seam_error::Point actual,
   if (xy>1e-12) out.left=(tangent[0]*out.delta[1]-tangent[1]*out.delta[0])/xy;
   return out;
 }
+struct WeldReport
+{
+  double expected=NAN, travel=NAN, before=NAN, beyond=NAN, span=NAN;
+  double left=NAN, right=NAN, left_at=NAN, right_at=NAN;
+  const char* side="N/A";
+  const char* length="N/A";
+};
+
+template<class Samples>
+WeldReport describeWeld(const seam_error::Reference& ref, const Samples& samples, double tol)
+{
+  using namespace seam_error;
+  WeldReport w;
+  const Point axis=sub(ref.end,ref.start);
+  w.expected=1000*(ref.circular ? 2*std::acos(-1.0)*ref.radius : norm(axis));
+  if (samples.size()<2) return w;
+  w.travel=0;
+  double lo=INFINITY, hi=-INFINITY;
+  for (std::size_t i=0;i<samples.size();++i) {
+    const auto& p=samples[i];
+    if (i) w.travel+=1000*norm(sub(p.actual,samples[i-1].actual));
+    const auto loc=locate(ref,p.actual,p.nearest);
+    if (std::isfinite(loc.left)) {
+      if (std::isnan(w.left)) w.left=w.right=0;
+      if (loc.left>w.left) { w.left=loc.left; w.left_at=loc.station; }
+      if (-loc.left>w.right) { w.right=-loc.left; w.right_at=loc.station; }
+    }
+    if (!ref.circular) {
+      // Unclamped projection retains travel past either endpoint.
+      const double x=1000*dot(sub(p.actual,ref.start),axis)/norm(axis);
+      lo=std::min(lo,x);
+      hi=std::max(hi,x);
+    }
+  }
+  if (!ref.circular) {
+    w.before=std::max(0.,-lo);
+    w.beyond=std::max(0.,hi-w.expected);
+    w.span=hi-lo;
+  }
+  if (std::isfinite(w.left))
+    w.side=w.left>tol ? (w.right>tol ? "HAI_BEN":"TRAI") : (w.right>tol ? "PHAI":"TRONG_NGUONG");
+  w.length=w.travel>w.expected+tol ? "DAI_HON" :
+           w.travel<w.expected-tol ? "NGAN_HON":"TRONG_NGUONG";
+  return w;
+}
 using Feedback = control_msgs::action::FollowJointTrajectory::Impl::FeedbackMessage;
 using GoalId = std::array<uint8_t,16>;
 seam_error::Point point(const Eigen::Vector3d& p) { return {p.x(),p.y(),p.z()}; }
@@ -74,6 +119,7 @@ class SolderErrorMonitor::Impl : public std::enable_shared_from_this<SolderError
 public:
   explicit Impl(rclcpp::Node::SharedPtr n) : node(std::move(n))
   {
+    declare("solder.error.report_threshold_mm",0.05);
     declare("solder.error.enabled",true);
     declare("solder.error.output_dir",std::string("/tmp/solder_tracking"));
     declare("solder.error.min_time_coverage",0.8);
@@ -117,6 +163,7 @@ public:
     std::optional<GoalId> previous_goal, goal;
     int arm=0, component=0,pad=0;
     int64_t armed_stamp=0;
+    double threshold_mm=0.05;
     double min_coverage=0.8,max_gap_limit=0.1;
     std::size_t rejected=0;
     bool overflow=false;
@@ -161,6 +208,9 @@ public:
     next->reference=reference;
     next->joints=msg.joint_names;
     next->component=component;next->pad=pad;
+    next->threshold_mm=node->get_parameter("solder.error.report_threshold_mm").as_double();
+    if (!std::isfinite(next->threshold_mm) || next->threshold_mm<0)
+      throw std::runtime_error("Invalid solder.error.report_threshold_mm");
     next->min_coverage=node->get_parameter("solder.error.min_time_coverage").as_double();
     next->max_gap_limit=node->get_parameter("solder.error.max_feedback_gap_seconds").as_double();
     if (!std::isfinite(next->min_coverage) || next->min_coverage<=0 || next->min_coverage>1 ||
@@ -272,10 +322,15 @@ public:
         csv << ',' << loc.left << '\n';
       }
       csv.close();
+      const auto w=describeWeld(s.reference,s.samples,s.threshold_mm);
+      const char* side=valid?w.side:"INVALID";
+      const char* length=valid?w.length:"INVALID";
+      const char* end_status=!valid?"INVALID":s.reference.circular?"N/A":
+          w.beyond>s.threshold_mm?"VUOT_CUOI":"KHONG_VUOT_NGUONG";
       std::ofstream summary(s.file+"_summary.csv");
       summary.exceptions(std::ios::failbit|std::ios::badbit);
       summary << std::setprecision(12)
-          << "component,pad,reference,execution_success,data_valid,samples,rejected,overflow,time_coverage,max_gap_s,weld_begin_s,weld_end_s,rmse_mm,max_error_mm,tracking_rmse_mm,tracking_max_mm,start_error_mm,end_error_mm,goal_id,command_rmse_mm,command_max_mm,peak_elapsed_s,command_at_peak_mm,tracking_at_peak_mm,peak_station_mm,peak_station_pct,peak_ref_x_mm,peak_ref_y_mm,peak_ref_z_mm,peak_dx_mm,peak_dy_mm,peak_dz_mm,peak_left_mm\n"
+          << "component,pad,reference,execution_success,data_valid,samples,rejected,overflow,time_coverage,max_gap_s,weld_begin_s,weld_end_s,rmse_mm,max_error_mm,tracking_rmse_mm,tracking_max_mm,start_error_mm,end_error_mm,goal_id,command_rmse_mm,command_max_mm,peak_elapsed_s,command_at_peak_mm,tracking_at_peak_mm,peak_station_mm,peak_station_pct,peak_ref_x_mm,peak_ref_y_mm,peak_ref_z_mm,peak_dx_mm,peak_dy_mm,peak_dz_mm,peak_left_mm,threshold_mm,side,max_left_mm,left_at_mm,max_right_mm,right_at_mm,expected_mm,sampled_travel_mm,extra_travel_mm,length_status,span_mm,before_start_mm,past_end_mm,end_status\n"
           << s.component << ',' << s.pad << ',' << (s.reference.circular?"circle":"segment") << ','
           << succeeded << ',' << valid << ',' << s.samples.size() << ',' << s.rejected << ',' << s.overflow << ','
           << coverage << ',' << gap << ',' << s.window.begin << ',' << s.window.end << ','
@@ -289,8 +344,16 @@ public:
           << ',' << peak.station << ',' << peak.percent;
       for (double x:target_mm) summary << ',' << x;
       for (double x:peak.delta) summary << ',' << x;
-      summary << ',' << peak.left << '\n';
+      summary << ',' << peak.left << ',' << s.threshold_mm << ',' << side
+              << ',' << w.left << ',' << w.left_at << ',' << w.right << ',' << w.right_at
+              << ',' << w.expected << ',' << w.travel << ',' << w.travel-w.expected << ',' << length
+              << ',' << w.span << ',' << w.before << ',' << w.beyond << ',' << end_status << '\n';
       summary.close();
+      RCLCPP_INFO(node->get_logger(),
+          "SOLDER_REPORT c=%d pad=%d lech=%s trai=%.4fmm tai %.4fmm phai=%.4fmm tai %.4fmm "
+          "duong_di_mau=%s (%.4f/%.4fmm delta=%+.4fmm) %s qua_cuoi=%.4fmm truoc_dau=%.4fmm nguong=%.4fmm",
+          s.component,s.pad,side,w.left,w.left_at,w.right,w.right_at,length,w.travel,w.expected,
+          w.travel-w.expected,end_status,w.beyond,w.before,s.threshold_mm);
       if (geometry.count) {
         RCLCPP_INFO(node->get_logger(),
             "SOLDER_PEAK c=%d pad=%d valid=%d t=%.6fs error=%.6fmm station=%.4fmm (%.2f%%) "
