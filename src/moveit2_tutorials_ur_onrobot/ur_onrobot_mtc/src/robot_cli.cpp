@@ -28,7 +28,8 @@ int main(int argc, char ** argv)
   std::cout << "  mission <name>\n";
   std::cout << "  missions                    # list available missions\n";
   std::cout << "  status\n";
-  std::cout << "  reset_scene\n";
+  std::cout << "  reset                     # restore PCB trial; keep CSV files\n";
+  std::cout << "  reset_scene               # alias for PCB reset\n";
   std::cout << "  help\n";
   std::cout << "  quit\n";
   std::cout << "> " << std::flush;

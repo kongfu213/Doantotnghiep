@@ -48,6 +48,8 @@ public:
 
   bool initializeScene();
   bool resetScene();
+  // SolderTask calls only after verified fake-hardware reset and scene detach.
+  bool clearHeldObjectsAfterSimulationReset();
   void printStatus();
 
   bool executeEnabled() const;

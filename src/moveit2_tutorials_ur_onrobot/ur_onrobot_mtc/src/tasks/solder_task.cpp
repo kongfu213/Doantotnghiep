@@ -1,10 +1,16 @@
 #include "ur_onrobot_mtc/tasks/solder_task.hpp"
 #include "ur_onrobot_mtc/pcb_geometry.hpp"
+#include "ur_onrobot_mtc/solder_error_monitor.hpp"
 
 // RRTConnect plans free-space transfers; Cartesian interpolation follows each
 // derived rectangular pad edge and performs the contact/descent stroke.
 
 #include <Eigen/Geometry>
+#include <control_msgs/action/follow_joint_trajectory.hpp>
+#include <controller_manager_msgs/srv/list_hardware_components.hpp>
+#include <rclcpp_action/rclcpp_action.hpp>
+#include <trajectory_msgs/msg/joint_trajectory_point.hpp>
+#include <atomic>
 #include <moveit/move_group_interface/move_group_interface.h>
 #include <moveit/planning_scene_interface/planning_scene_interface.h>
 #include <moveit/planning_scene/planning_scene.h>
@@ -66,6 +72,20 @@ geometry_msgs::msg::Pose pose(const Transform& t)
 
 Eigen::Vector3d vector(const std::array<double, 3>& v) { return {v[0], v[1], v[2]}; }
 std::string prefix(ArmSide arm) { return arm == ArmSide::LEFT ? "left_" : "right_"; }
+
+// ros2_control message compatibility: older releases use class_type.
+// If neither field exists, return empty and reject reset (never bypass the check).
+template <typename Component>
+auto hardwarePlugin(const Component& component, int)
+    -> decltype(std::string(component.plugin_name))
+{ return component.plugin_name; }
+template <typename Component>
+auto hardwarePlugin(const Component& component, long)
+    -> decltype(std::string(component.class_type))
+{ return component.class_type; }
+template <typename Component>
+std::string hardwarePlugin(const Component&, ...)
+{ return {}; }
 
 // Only allow each object's own gripper to touch it during pickup/release.
 // Restore individual pairs against the latest ACM, preserving other changes.
@@ -141,6 +161,7 @@ class SolderTask::Impl
 public:
   explicit Impl(std::shared_ptr<DualArmInterface> robot) : robot_(std::move(robot)), node_(robot_->node())
   {
+    error_monitor_ = std::make_unique<SolderErrorMonitor>(node_);
     scene_client_ = node_->create_client<moveit_msgs::srv::GetPlanningScene>("/get_planning_scene");
     if (!node_->has_parameter("solder.holder_arm")) node_->declare_parameter<std::string>("solder.holder_arm", "left");
     if (!node_->has_parameter("solder.dwell_seconds")) node_->declare_parameter<double>("solder.dwell_seconds", 1.5);
@@ -160,6 +181,7 @@ public:
   bool execute(int component)
   {
     try {
+      if (reset_incomplete_) throw std::runtime_error("Previous RESET incomplete: run reset successfully before solder");
       if (component < 0 || component > 3) throw std::runtime_error("Use solder [1|2|3|all]");
       if (!robot_->executeEnabled()) throw std::runtime_error("SOLDER needs execute:=true on fake hardware");
       const ArmSide holder = DualArmInterface::parseArmSide(node_->get_parameter("solder.holder_arm").as_string());
@@ -179,6 +201,9 @@ public:
       Group holder_group(node_, prefix(holder) + "ur_onrobot_manipulator");
       Group tool_group(node_, prefix(solderer) + "ur_onrobot_manipulator");
       configure(holder_group, holder); configure(tool_group, solderer);
+      // Capture ONCE, before pickup changes the scene or controller state.
+      // Keep this baseline across subsequent solder/reset commands.
+      captureResetBaseline();
       refreshPlannerCatalog(tool_group);
       const auto model = holder_group.getRobotModel();
       const auto* holder_hand = model->getJointModelGroup(prefix(holder) + "ur_onrobot_gripper");
@@ -267,23 +292,23 @@ public:
         if (!robot_->releaseHeldObject(object)) throw std::runtime_error("Component release failed");
         status("RETREAT_HOLDER " + std::to_string(i));
         cartesian(holder_group, above * hand_to_component.inverse());
-        // Raise the empty holder first. For the left component arm, plan from
-        // this clear pose directly to the SRDF home pose instead of targeting
-        // an intermediate Cartesian park point that may be outside its reach.
-        Transform holder_park = above * hand_to_component.inverse();
-        Transform holder_park_high = holder_park;
-        holder_park_high.translation() += board.linear().col(2) * 0.05;
-        status("PARK_HOLDER_RAISE " + std::to_string(i));
-        cartesianOrPlan(holder_group, holder_park_high, "PARK_HOLDER_RAISE");
-
-        // The component is released and the gripper has risen clear of it;
-        // restore normal collision rules before planning the return move.
+        // RETREAT_HOLDER already returned the empty gripper to the tested
+        // preplace pose. Restore collision checks before free-space planning.
         component_contacts.restore();
 
         if (holder == ArmSide::LEFT) {
+          // An extra vertical raise can leave the reachable workspace. Use a
+          // joint-space goal so RRTConnect can change wrist orientation and
+          // find a collision-free route directly from the successful retreat.
           status("HOME_LEFT_AFTER_RELEASE " + std::to_string(i));
           moveNamedTarget(holder_group, "left_home", "after component release");
         } else {
+          // Preserve the existing right-holder parking behaviour.
+          Transform holder_park = above * hand_to_component.inverse();
+          Transform holder_park_high = holder_park;
+          holder_park_high.translation() += board.linear().col(2) * 0.05;
+          status("PARK_HOLDER_RAISE " + std::to_string(i));
+          cartesianOrPlan(holder_group, holder_park_high, "PARK_HOLDER_RAISE");
           const double board_side = -1.0;
           holder_park = holder_park_high;
           holder_park.translation() += board.linear().col(1) * (board_side * 0.17);
@@ -330,7 +355,260 @@ public:
     }
   }
 
+
+  // Serialized by CommandDispatcher, just like execute(). This is a fake-hardware
+  // reset, not a collision-free robot motion. Never enable it on real hardware.
+  bool reset()
+  {
+    try {
+      if (!robot_->executeEnabled()) throw std::runtime_error("RESET needs execute:=true");
+      captureResetBaseline();
+      requireFakeHardware();
+      settlePendingResetGoals();
+      const std::set<std::string> ids = {"pcb", "component_1", "component_2", "component_3", "solder_tool"};
+      const auto attached = scene_.getAttachedObjects();
+      for (const auto& entry : attached)
+        if (!ids.count(entry.first))
+          throw std::runtime_error("RESET refused: unrelated attached object " + entry.first);
+
+      reset_incomplete_ = true;
+      status("RESETTING");
+      // No monitor session should normally survive execute(); close a partial
+      // one as failed rather than mixing reset feedback into measured welds.
+      error_monitor_->finish(false);
+      for (const auto& target : reset_targets_) resetController(target);
+      verifyResetJoints();
+
+      // Apply detach + original world poses in ONE diff. Do not respawn a second
+      // copy of an attached iron, and do not replace measured /joint_states.
+      moveit_msgs::msg::PlanningScene diff;
+      diff.is_diff = true;
+      diff.robot_state.is_diff = true;
+      for (const auto& entry : attached) {
+        auto removal = entry.second;
+        removal.object.operation = moveit_msgs::msg::CollisionObject::REMOVE;
+        diff.robot_state.attached_collision_objects.push_back(removal);
+      }
+      diff.world = reset_scene_.world;
+      for (auto& object : diff.world.collision_objects)
+        object.operation = moveit_msgs::msg::CollisionObject::ADD;
+      diff.allowed_collision_matrix = reset_scene_.allowed_collision_matrix;
+      diff.object_colors = reset_scene_.object_colors;
+      if (!scene_.applyPlanningScene(diff)) throw std::runtime_error("Cannot restore PCB PlanningScene");
+      if (!scene_.getAttachedObjects().empty())
+        throw std::runtime_error("Attached objects remain after reset");
+      if (!robot_->clearHeldObjectsAfterSimulationReset())
+        throw std::runtime_error("Cannot clear held-object bookkeeping");
+
+      const auto restored = scene_.getObjects({"pcb", "component_1", "component_2", "component_3", "solder_tool"});
+      for (const auto& original : reset_scene_.world.collision_objects) {
+        const auto it = restored.find(original.id);
+        if (it == restored.end() ||
+            (transform(it->second.pose).matrix() - transform(original.pose).matrix()).norm() > 1e-6 ||
+            it->second.primitives.size() != original.primitives.size())
+          throw std::runtime_error("RESET world object not restored: " + original.id);
+      }
+      completed_.clear();
+      marks_.markers.clear();
+      path_marks_.markers.clear();
+      visualization_msgs::msg::MarkerArray clear;
+      visualization_msgs::msg::Marker marker;
+      marker.header.frame_id = "world";
+      marker.header.stamp = node_->now();
+      marker.action = visualization_msgs::msg::Marker::DELETEALL;
+      clear.markers.push_back(marker);
+      marker_pub_->publish(clear); // transient-local history also replaces old marks
+      reset_incomplete_ = false;
+      status("RESET_DONE");
+      RCLCPP_INFO(node_->get_logger(), "RESET complete: ready for solder 1/2/3/all; previous CSV files preserved");
+      return true;
+    } catch (const std::exception& e) {
+      status(std::string("RESET_FAILED: ") + e.what());
+      RCLCPP_ERROR(node_->get_logger(), "RESET failed: %s. Retry reset after fixing the reported controller/scene issue.", e.what());
+      return false;
+    }
+  }
+
 private:
+  struct ResetTarget
+  {
+    std::string controller;
+    std::vector<std::string> joints;
+    std::vector<double> positions;
+    double seconds;
+  };
+
+  void captureResetBaseline()
+  {
+    if (reset_baseline_ready_) return;
+    if (!scene_.getAttachedObjects().empty())
+      throw std::runtime_error("Cannot capture RESET baseline while an object is attached");
+    Group group(node_, "dual_arms");
+    const auto state = group.getCurrentState(5.0);
+    if (!state) throw std::runtime_error("No joint states for RESET baseline");
+    std::vector<ResetTarget> targets;
+    for (const auto arm : {ArmSide::LEFT, ArmSide::RIGHT}) {
+      for (const bool gripper : {false, true}) {
+        const auto pre = prefix(arm);
+        Group measured_group(node_, pre + (gripper ? "ur_onrobot_gripper" : "ur_onrobot_manipulator"));
+        const auto measured = measured_group.getCurrentState(5.0);
+        if (!measured) throw std::runtime_error("No joint state for RESET group " + pre);
+        const auto* jmg = measured->getRobotModel()->getJointModelGroup(
+            pre + (gripper ? "ur_onrobot_gripper" : "ur_onrobot_manipulator"));
+        if (!jmg) throw std::runtime_error("Missing RESET joint group " + pre);
+        ResetTarget target;
+        target.controller = "/" + pre + (gripper ? "finger_width_trajectory_controller" : "joint_trajectory_controller");
+        // Send active joints only: mimic variables must not enter controller goals.
+        for (const auto* joint : jmg->getActiveJointModels()) {
+          if (joint->getVariableCount() != 1) throw std::runtime_error("RESET supports single-variable joints only");
+          const auto& name = joint->getVariableNames().front();
+          const double position = measured->getVariablePosition(name);
+          if (!std::isfinite(position)) throw std::runtime_error("Invalid initial joint " + name);
+          target.joints.push_back(name);
+          target.positions.push_back(position);
+        }
+        if (target.joints.empty()) throw std::runtime_error("Empty RESET joint group");
+        target.seconds = gripper ? 1.0 : 6.0;
+        targets.push_back(std::move(target));
+      }
+    }
+    if (!scene_client_->wait_for_service(3s)) throw std::runtime_error("PlanningScene service unavailable");
+    auto request = std::make_shared<moveit_msgs::srv::GetPlanningScene::Request>();
+    request->components.components =
+        moveit_msgs::msg::PlanningSceneComponents::WORLD_OBJECT_GEOMETRY |
+        moveit_msgs::msg::PlanningSceneComponents::ALLOWED_COLLISION_MATRIX |
+        moveit_msgs::msg::PlanningSceneComponents::OBJECT_COLORS;
+    auto future = scene_client_->async_send_request(request);
+    if (future.wait_for(3s) != std::future_status::ready) throw std::runtime_error("RESET scene capture timed out");
+    auto baseline = future.get()->scene;
+    const std::set<std::string> ids = {"pcb", "component_1", "component_2", "component_3", "solder_tool"};
+    auto& objects = baseline.world.collision_objects;
+    objects.erase(std::remove_if(objects.begin(), objects.end(), [&](const auto& object) {
+      return !ids.count(object.id);
+    }), objects.end());
+    std::set<std::string> found;
+    for (const auto& object : objects) found.insert(object.id);
+    if (found != ids) throw std::runtime_error("PCB scene not ready: reset baseline needs PCB, 3 components and solder_tool");
+    auto& colors = baseline.object_colors;
+    colors.erase(std::remove_if(colors.begin(), colors.end(), [&](const auto& color) {
+      return !ids.count(color.id);
+    }), colors.end());
+    reset_scene_ = std::move(baseline);
+    reset_targets_ = std::move(targets);
+    reset_baseline_ready_ = true;
+    RCLCPP_INFO(node_->get_logger(), "RESET baseline captured before first solder: original PCB objects and measured joints");
+  }
+
+  void requireFakeHardware()
+  {
+    // Query the running controller manager, not the locally generated URDF:
+    // its robot_description can differ from the hardware that is actually active.
+    auto client = node_->create_client<controller_manager_msgs::srv::ListHardwareComponents>(
+        "/controller_manager/list_hardware_components");
+    if (!client->wait_for_service(3s)) throw std::runtime_error("Cannot verify fake hardware: controller_manager service unavailable");
+    auto future = client->async_send_request(
+        std::make_shared<controller_manager_msgs::srv::ListHardwareComponents::Request>());
+    if (future.wait_for(3s) != std::future_status::ready) throw std::runtime_error("Fake hardware verification timed out");
+    std::set<std::string> verified;
+    const auto hardware = future.get();
+    for (const auto& component : hardware->component) {
+      const std::string plugin = hardwarePlugin(component, 0);
+      const bool fake = plugin == "mock_components/GenericSystem" ||
+                        plugin == "fake_components/GenericSystem" ||
+                        plugin == "test_hardware_components/TestSingleJointActuator";
+      for (const auto& interface : component.command_interfaces) {
+        for (const auto& target : reset_targets_) {
+          for (const auto& joint : target.joints) {
+            if (interface.name != joint + "/position") continue;
+            if (!fake || component.state.id != 3 || !interface.is_available)
+              throw std::runtime_error("RESET is fake-hardware only; unverified/inactive hardware for " + joint + ": " + plugin);
+            verified.insert(joint);
+          }
+        }
+      }
+    }
+    for (const auto& target : reset_targets_)
+      for (const auto& joint : target.joints)
+        if (!verified.count(joint)) throw std::runtime_error("No verified fake position interface for " + joint);
+  }
+
+  void resetController(const ResetTarget& target)
+  {
+    using Action = control_msgs::action::FollowJointTrajectory;
+    using Handle = rclcpp_action::ClientGoalHandle<Action>;
+    auto client = rclcpp_action::create_client<Action>(node_, target.controller + "/follow_joint_trajectory");
+    if (!client->wait_for_action_server(3s)) throw std::runtime_error("RESET controller unavailable: " + target.controller);
+    Action::Goal goal;
+    goal.trajectory.joint_names = target.joints;
+    trajectory_msgs::msg::JointTrajectoryPoint point;
+    point.positions = target.positions;
+    point.velocities.assign(target.positions.size(), 0.0);
+    point.time_from_start = rclcpp::Duration::from_seconds(target.seconds);
+    goal.trajectory.points.push_back(point);
+    auto abandoned = std::make_shared<std::atomic<bool>>(false);
+    rclcpp_action::Client<Action>::SendGoalOptions options;
+    options.goal_response_callback = [client, abandoned](const Handle::SharedPtr& handle) {
+      if (handle && abandoned->load()) client->async_cancel_goal(handle);
+    };
+    auto sent = client->async_send_goal(goal, options);
+    if (sent.wait_for(3s) != std::future_status::ready) {
+      abandoned->store(true);
+      // Keep the client alive until any late acceptance callback cancels it.
+      reset_pending_goals_.push_back({client, sent});
+      throw std::runtime_error("RESET goal acceptance timed out: " + target.controller);
+    }
+    auto handle = sent.get();
+    if (!handle) throw std::runtime_error("RESET goal rejected: " + target.controller);
+    auto result = client->async_get_result(handle);
+    if (result.wait_for(20s) != std::future_status::ready) {
+      client->async_cancel_goal(handle);
+      reset_pending_goals_.push_back({client, sent});
+      throw std::runtime_error("RESET controller timed out: " + target.controller);
+    }
+    const auto finished = result.get();
+    if (finished.code != rclcpp_action::ResultCode::SUCCEEDED || !finished.result ||
+        finished.result->error_code != Action::Result::SUCCESSFUL)
+      throw std::runtime_error("RESET execution failed: " + target.controller);
+  }
+
+  void settlePendingResetGoals()
+  {
+    // A timeout must not leave a late-accepted reset goal running into the next
+    // trial. Keep it pending until the controller confirms a terminal result.
+    for (const auto& pending : reset_pending_goals_) {
+      if (pending.acceptance.wait_for(0s) != std::future_status::ready)
+        throw std::runtime_error("Previous RESET goal is still awaiting acceptance; retry reset after controller recovery");
+      const auto handle = pending.acceptance.get();
+      if (!handle) continue;
+      pending.client->async_cancel_goal(handle);
+      auto result = pending.client->async_get_result(handle);
+      if (result.wait_for(3s) != std::future_status::ready)
+        throw std::runtime_error("Previous RESET controller has not stopped yet; retry reset after controller recovery");
+      (void)result.get();
+    }
+    reset_pending_goals_.clear();
+  }
+
+  void verifyResetJoints()
+  {
+    Group group(node_, "dual_arms");
+    for (int attempt = 0; attempt < 30; ++attempt) {
+      const auto state = group.getCurrentState(1.0);
+      bool ok = static_cast<bool>(state);
+      if (state) {
+        for (const auto& target : reset_targets_)
+          for (std::size_t i = 0; i < target.joints.size(); ++i) {
+            const double actual = state->getVariablePosition(target.joints[i]);
+            const double tolerance = target.seconds < 2.0 ? 1e-4 : 1e-3;
+            ok = ok && std::isfinite(actual) && std::abs(actual - target.positions[i]) <= tolerance;
+          }
+      }
+      if (ok) return;
+      rclcpp::sleep_for(100ms);
+    }
+    throw std::runtime_error("RESET joint_states do not match initial joints");
+  }
+
   void configure(Group& group, ArmSide arm)
   {
     group.setEndEffectorLink(prefix(arm) + "gripper_tcp");
@@ -580,9 +858,45 @@ private:
 
   bool planCartesian(Group& group, const std::vector<Transform>& targets,
                      const moveit::core::RobotState& start, Group::Plan& result,
-                     bool log_incomplete = true)
+                     bool log_incomplete = true, std::size_t* seam_start_index = nullptr)
   {
     if (targets.empty()) return false;
+    if (seam_start_index) {
+      if (targets.size()<2) return false;
+      // Plan descent to the FIRST contact separately from the weld waypoints,
+      // preserving their exact semantic boundary. Each leg checks collisions.
+      // Join both legs and retime once; execution remains ONE controller goal.
+      Group::Plan descent, weld;
+      if (!planCartesian(group, std::vector<Transform>{targets.front()}, start, descent, log_incomplete))
+        return false;
+      robot_trajectory::RobotTrajectory down(group.getRobotModel(), group.getName());
+      down.setRobotTrajectoryMsg(start, descent.trajectory_);
+      if (down.getWayPointCount()<2) return false;
+      const std::vector<Transform> weld_targets(targets.begin()+1, targets.end());
+      if (!planCartesian(group, weld_targets, down.getLastWayPoint(), weld, log_incomplete))
+        return false;
+      robot_trajectory::RobotTrajectory seam(group.getRobotModel(), group.getName());
+      seam.setRobotTrajectoryMsg(down.getLastWayPoint(), weld.trajectory_);
+      if (seam.getWayPointCount()<2) return false;
+      robot_trajectory::RobotTrajectory combined(group.getRobotModel(), group.getName());
+      for (std::size_t i=0;i<down.getWayPointCount();++i)
+        combined.addSuffixWayPoint(down.getWayPoint(i),0.0);
+      const std::size_t boundary=combined.getWayPointCount()-1;
+      // The first weld point is the shared end of descent, so append it once.
+      for (std::size_t i=1;i<seam.getWayPointCount();++i)
+        combined.addSuffixWayPoint(seam.getWayPoint(i),0.0);
+      trajectory_processing::IterativeParabolicTimeParameterization timing;
+      if (!timing.computeTimeStamps(combined,0.10,0.10)) return false;
+      moveit::core::robotStateToRobotStateMsg(start,result.start_state_);
+      combined.getRobotTrajectoryMsg(result.trajectory_);
+      std::vector<double> times;
+      for (const auto& waypoint:result.trajectory_.joint_trajectory.points)
+        times.push_back(waypoint.time_from_start.sec + 1e-9*waypoint.time_from_start.nanosec);
+      try { (void)seam_error::weldWindowFromIndex(times,boundary); }
+      catch (const std::invalid_argument&) { return false; }
+      *seam_start_index=boundary;
+      return true;
+    }
     group.setStartState(start);
     std::vector<geometry_msgs::msg::Pose> waypoints;
     waypoints.reserve(targets.size());
@@ -678,6 +992,7 @@ private:
     Transform contact;
     Group::Plan transfer;
     Group::Plan descent;
+    std::size_t seam_start_index = 0;
     Eigen::Vector3d direction = Eigen::Vector3d::Zero();
     double clearance = 0.0;
     double tilt_deg = 0.0;
@@ -899,20 +1214,15 @@ private:
     const auto joint_length_range = range_for([](const auto& c) { return c.joint_length; });
     const auto duration_range = range_for([](const auto& c) { return c.duration; });
     const auto smoothness_range = range_for([](const auto& c) { return c.smoothness; });
-    const auto clearance_range = range_for([](const auto& c) { return c.clearance; });
 
     for (auto& candidate : candidates) {
-      // Collision checks are hard filters. This small higher-clearance preference
-      // is a geometric proxy, not an exact minimum-distance measurement.
-      const double clearance_preference =
-          1.0 - normalized(candidate.clearance, clearance_range);
       // Rank all feasible candidates using the weighted normalized objective.
       // Lower scores indicate a preferred trade-off among the path metrics.
       candidate.score =
-          0.10 * normalized(candidate.tcp_length, tcp_length_range) +
-          0.10 * normalized(candidate.joint_length, joint_length_range) + 
-          0.10 * normalized(candidate.duration, duration_range) +
-          0.70 * normalized(candidate.smoothness, smoothness_range);
+          1.0 * normalized(candidate.tcp_length, tcp_length_range) +
+          0.0 * normalized(candidate.joint_length, joint_length_range) + 
+          0.0 * normalized(candidate.duration, duration_range) +
+          0.0 * normalized(candidate.smoothness, smoothness_range);
       
     } 
   } 
@@ -950,7 +1260,8 @@ private:
  
       // Check the complete descent and solder stroke with the iron attached.
       Group::Plan contact_plan;
-      if (!planCartesian(group, contact_path, candidate, contact_plan)) continue;
+      std::size_t checked_boundary=0;
+      if (!planCartesian(group, contact_path, candidate, contact_plan, true, &checked_boundary)) continue;
       ++stats.descents;
 
       const auto recordCandidate = [&](Group::Plan&& approach_plan,
@@ -962,7 +1273,8 @@ private:
         transfer.setRobotTrajectoryMsg(start, approach_plan.trajectory_);
         if (!transfer.getWayPointCount()) return false;
         Group::Plan verified_contact;
-        if (!planCartesian(group, contact_path, transfer.getLastWayPoint(), verified_contact))
+        std::size_t seam_start_index=0;
+        if (!planCartesian(group, contact_path, transfer.getLastWayPoint(), verified_contact, true, &seam_start_index))
           return false;
 
         PadPlanCandidate option;
@@ -970,6 +1282,7 @@ private:
         option.contact = contact_path.front();
         option.transfer = std::move(approach_plan);
         option.descent = std::move(verified_contact);
+        option.seam_start_index = seam_start_index;
         option.direction = direction;
         option.clearance = clearance;
         option.tilt_deg = tilt_deg;
@@ -1132,7 +1445,7 @@ private:
     // Shift the simulated weld seam 2 mm along world X, away from the
     // component. Pad 1 in the current scene is on negative X, so its seam
     // moves toward -X; the opposite pad moves toward +X.
-    constexpr double weld_x_offset = 0.002;
+    constexpr double weld_x_offset = 0.0003;
     const double outward_x = pad_center.x() - component_pose.translation().x();
     const double x_sign = outward_x < 0.0 ? -1.0 : 1.0;
     const Eigen::Vector3d weld_shift(x_sign * weld_x_offset, 0.0, 0.0);
@@ -1403,7 +1716,25 @@ private:
                ? "APPROACH_CIRCULAR_SEAM " + std::to_string(component)
                : "APPROACH_PAD " + std::to_string(component) + ":" + std::to_string(pad + 1));
     run(group, best.transfer);
-    run(group, best.descent);
+    // Reference is the intended seam (including existing 2 mm offsets), not
+    // the TCP marker or the points returned by the planner. Controller actual
+    // feedback is transformed through FK and the measured tool attachment.
+    seam_error::Reference reference;
+    reference.circular = circular_seam;
+    reference.start = {contact_points.front().x(), contact_points.front().y(), contact_points.front().z()};
+    reference.end = {contact_points.back().x(), contact_points.back().y(), contact_points.back().z()};
+    reference.center = {seam_center.x(), seam_center.y(), seam_center.z()};
+    reference.normal = {normal.x(), normal.y(), normal.z()};
+    reference.radius = circular_seam ? (contact_points.front() - seam_center).norm() : 0.0;
+    error_monitor_->start(group, best.descent, hand_to_tip, reference,
+                          component, circular_seam ? 0 : static_cast<int>(pad + 1), best.seam_start_index);
+    try {
+      run(group, best.descent);
+    } catch (...) {
+      error_monitor_->finish(false); // Keep failed/partial execution labelled.
+      throw;
+    }
+    error_monitor_->finish(true); // Before dwell and retreat, which are excluded.
     status(circular_seam
                ? "DWELL_CIRCULAR_SEAM " + std::to_string(component)
                : "DWELL_PAD " + std::to_string(component) + ":" + std::to_string(pad + 1));
@@ -1545,6 +1876,17 @@ private:
     RCLCPP_INFO(node_->get_logger(), "SOLDER %s", text.c_str());
   }
 
+  bool reset_incomplete_ = false;
+  bool reset_baseline_ready_ = false;
+  moveit_msgs::msg::PlanningScene reset_scene_;
+  std::vector<ResetTarget> reset_targets_;
+  struct PendingResetGoal
+  {
+    rclcpp_action::Client<control_msgs::action::FollowJointTrajectory>::SharedPtr client;
+    std::shared_future<rclcpp_action::ClientGoalHandle<control_msgs::action::FollowJointTrajectory>::SharedPtr> acceptance;
+  };
+  std::vector<PendingResetGoal> reset_pending_goals_;
+  std::unique_ptr<SolderErrorMonitor> error_monitor_;
   std::shared_ptr<DualArmInterface> robot_;
   rclcpp::Node::SharedPtr node_;
   Scene scene_;
@@ -1568,4 +1910,5 @@ SolderTask::SolderTask(std::shared_ptr<DualArmInterface> robot)
   : TaskBase(robot), impl_(std::make_unique<Impl>(std::move(robot))) {}
 SolderTask::~SolderTask() = default;
 bool SolderTask::execute(int component) { return impl_->execute(component); }
+bool SolderTask::reset() { return impl_->reset(); }
 }  // namespace ur_onrobot_mtc

@@ -6480,6 +6480,15 @@ public:
     }
   }
 
+  bool apiClearHeldObjectsAfterSimulationReset()
+  {
+    moveit::planning_interface::PlanningSceneInterface psi;
+    if (!psi.getAttachedObjects().empty()) return false;
+    left_held_ = HeldObject{};
+    right_held_ = HeldObject{};
+    return true;
+  }
+
   bool apiResetScene()
   {
     if (left_held_.valid || right_held_.valid) {
@@ -6649,6 +6658,11 @@ DualArmInterface::getNodeBaseInterface()
 rclcpp::Node::SharedPtr DualArmInterface::node() const
 {
   return impl_->apiNode();
+}
+
+bool DualArmInterface::clearHeldObjectsAfterSimulationReset()
+{
+  return impl_->apiClearHeldObjectsAfterSimulationReset();
 }
 
 bool DualArmInterface::initializeScene()

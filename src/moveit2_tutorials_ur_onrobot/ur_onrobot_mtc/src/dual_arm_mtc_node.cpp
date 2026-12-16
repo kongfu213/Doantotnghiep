@@ -87,7 +87,8 @@ public:
     RCLCPP_INFO(logger, " mission <name>           # run a predefined mission");
     RCLCPP_INFO(logger, " missions                 # list predefined missions");
     RCLCPP_INFO(logger, " status");
-    RCLCPP_INFO(logger, " reset_scene");
+    RCLCPP_INFO(logger, " reset                   # restore PCB trial without restarting RViz");
+    RCLCPP_INFO(logger, " reset_scene             # alias in PCB mode; stack scene otherwise");
     RCLCPP_INFO(logger, " help");
     RCLCPP_INFO(logger, "==========================================");
   }
@@ -152,10 +153,14 @@ private:
       return true;
     }
 
-    if (op == "reset_scene") {
-      if (!robot_->node()->get_parameter("command_initialize_stack_scene").as_bool()) {
-        RCLCPP_ERROR(robot_->node()->get_logger(), "PCB mode: restart the simulation to reset the scene");
+    if (op == "reset" || op == "reset_scene") {
+      std::string extra;
+      if (ss >> extra) {
+        RCLCPP_ERROR(robot_->node()->get_logger(), "Usage: reset");
         return false;
+      }
+      if (!robot_->node()->get_parameter("command_initialize_stack_scene").as_bool()) {
+        return solder_task_->reset();
       }
       return robot_->resetScene();
     }

@@ -12,6 +12,7 @@ public:
   ~SolderTask();
   // 0 = all three components; 1..3 = one matching component/slot.
   bool execute(int component = 0);
+  bool reset();
 
 private:
   class Impl;

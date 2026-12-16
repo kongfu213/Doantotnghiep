@@ -10,6 +10,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(control_msgs REQUIRED)
+find_package(controller_manager_msgs REQUIRED)
+find_package(rclcpp_action REQUIRED)
+find_package(trajectory_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(shape_msgs REQUIRED)
@@ -21,6 +25,7 @@ find_package(visualization_msgs REQUIRED)
 find_package(Eigen3 REQUIRED)
 
 add_library(${PROJECT_NAME}_core
+  src/solder_error_monitor.cpp
   src/dual_arm_interface.cpp
   src/tasks/robot_selector.cpp
   src/tasks/pick_task.cpp
@@ -39,6 +44,10 @@ target_include_directories(${PROJECT_NAME}_core
 )
 
 ament_target_dependencies(${PROJECT_NAME}_core
+  control_msgs
+  controller_manager_msgs
+  rclcpp_action
+  trajectory_msgs
   rclcpp
   std_msgs
   geometry_msgs
@@ -124,6 +133,10 @@ install(
 
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 ament_export_dependencies(
+  control_msgs
+  controller_manager_msgs
+  rclcpp_action
+  trajectory_msgs
   rclcpp
   std_msgs
   geometry_msgs
@@ -134,5 +147,12 @@ ament_export_dependencies(
   moveit_task_constructor_core
   visualization_msgs
 )
+
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(test_seam_error_geometry test/test_seam_error_geometry.cpp)
+  target_include_directories(test_seam_error_geometry PRIVATE include)
+  add_test(NAME seam_error_geometry COMMAND test_seam_error_geometry)
+endif()
 
 ament_package()
