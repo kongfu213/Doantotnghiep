@@ -20,6 +20,43 @@ namespace ur_onrobot_mtc
 {
 namespace
 {
+// World residual = measured tip minus closest point, in mm.
+// Circle station follows the right-hand rule around the reference normal.
+struct SeamLocation
+{
+  double station=NAN, percent=NAN, left=NAN;
+  seam_error::Point delta{NAN,NAN,NAN};
+};
+SeamLocation locate(const seam_error::Reference& ref, seam_error::Point actual,
+                    seam_error::Point nearest)
+{
+  using namespace seam_error;
+  SeamLocation out;
+  out.delta=mul(sub(actual,nearest),1000);
+  Point tangent=sub(ref.end,ref.start);
+  if (ref.circular) {
+    const auto n=mul(ref.normal,1/norm(ref.normal));
+    const auto r=sub(nearest,ref.center);
+    const auto d=sub(actual,ref.center);
+    if (norm(sub(d,mul(n,dot(d,n))))<1e-12) return out; // Ambiguous azimuth.
+    tangent={n[1]*r[2]-n[2]*r[1],n[2]*r[0]-n[0]*r[2],n[0]*r[1]-n[1]*r[0]};
+    const auto first=sub(ref.start,ref.center);
+    const double turn=2*std::acos(-1.0);
+    double angle=std::atan2(-dot(tangent,first),dot(r,first));
+    if (angle<0) angle+=turn;
+    if (angle>=turn-1e-12) angle=0;
+    out.station=1000*angle*ref.radius;
+    out.percent=100*angle/turn;
+  } else {
+    const double fraction=std::clamp(dot(sub(nearest,ref.start),tangent)/dot(tangent,tangent),0.,1.);
+    out.station=1000*fraction*norm(tangent);
+    out.percent=100*fraction;
+  }
+  // Positive to the left looking along the XY tangent, positive Z upwards.
+  const double xy=std::hypot(tangent[0],tangent[1]);
+  if (xy>1e-12) out.left=(tangent[0]*out.delta[1]-tangent[1]*out.delta[0])/xy;
+  return out;
+}
 using Feedback = control_msgs::action::FollowJointTrajectory::Impl::FeedbackMessage;
 using GoalId = std::array<uint8_t,16>;
 seam_error::Point point(const Eigen::Vector3d& p) { return {p.x(),p.y(),p.z()}; }
@@ -201,10 +238,14 @@ public:
     }
     // Evaluate desired tip against the same reference, at the same sample times.
     // Keep feedback callbacks, measured samples and validity thresholds unchanged.
+    SeamLocation peak;
+    seam_error::Point target_mm{NAN,NAN,NAN};
     double peak_elapsed=NAN, command_at_peak=NAN, tracking_at_peak=NAN;
     for (const auto& sample:s.samples) {
       const double cmd=s.reference.distance(sample.desired);
       if (!geometry.count || sample.error>geometry.maximum) {
+        peak=locate(s.reference,sample.actual,sample.nearest);
+        target_mm=seam_error::mul(sample.nearest,1000);
         peak_elapsed=sample.time-s.window.begin;
         command_at_peak=cmd;
         tracking_at_peak=sample.tracking;
@@ -219,18 +260,22 @@ public:
       std::ofstream csv(s.file+".csv");
       csv.exceptions(std::ios::failbit|std::ios::badbit);
       csv << std::setprecision(12)
-          << "time_from_start_s,weld_elapsed_s,actual_x_m,actual_y_m,actual_z_m,desired_x_m,desired_y_m,desired_z_m,nearest_x_m,nearest_y_m,nearest_z_m,geometric_error_mm,tracking_error_mm,command_path_mm\n";
+          << "time_from_start_s,weld_elapsed_s,actual_x_m,actual_y_m,actual_z_m,desired_x_m,desired_y_m,desired_z_m,nearest_x_m,nearest_y_m,nearest_z_m,geometric_error_mm,tracking_error_mm,command_path_mm,station_mm,station_pct,dx_mm,dy_mm,dz_mm,left_mm\n";
       for (const auto& v:s.samples) {
         csv << v.time << ',' << v.time-s.window.begin;
         for (auto point_value:{v.actual,v.desired,v.nearest})
           for (double x:point_value) csv << ',' << x;
-        csv << ',' << 1000*v.error << ',' << 1000*v.tracking << ',' << 1000*s.reference.distance(v.desired) << '\n';
+        const auto loc=locate(s.reference,v.actual,v.nearest);
+        csv << ',' << 1000*v.error << ',' << 1000*v.tracking << ',' << 1000*s.reference.distance(v.desired)
+            << ',' << loc.station << ',' << loc.percent;
+        for (double x:loc.delta) csv << ',' << x;
+        csv << ',' << loc.left << '\n';
       }
       csv.close();
       std::ofstream summary(s.file+"_summary.csv");
       summary.exceptions(std::ios::failbit|std::ios::badbit);
       summary << std::setprecision(12)
-          << "component,pad,reference,execution_success,data_valid,samples,rejected,overflow,time_coverage,max_gap_s,weld_begin_s,weld_end_s,rmse_mm,max_error_mm,tracking_rmse_mm,tracking_max_mm,start_error_mm,end_error_mm,goal_id,command_rmse_mm,command_max_mm,peak_elapsed_s,command_at_peak_mm,tracking_at_peak_mm\n"
+          << "component,pad,reference,execution_success,data_valid,samples,rejected,overflow,time_coverage,max_gap_s,weld_begin_s,weld_end_s,rmse_mm,max_error_mm,tracking_rmse_mm,tracking_max_mm,start_error_mm,end_error_mm,goal_id,command_rmse_mm,command_max_mm,peak_elapsed_s,command_at_peak_mm,tracking_at_peak_mm,peak_station_mm,peak_station_pct,peak_ref_x_mm,peak_ref_y_mm,peak_ref_z_mm,peak_dx_mm,peak_dy_mm,peak_dz_mm,peak_left_mm\n"
           << s.component << ',' << s.pad << ',' << (s.reference.circular?"circle":"segment") << ','
           << succeeded << ',' << valid << ',' << s.samples.size() << ',' << s.rejected << ',' << s.overflow << ','
           << coverage << ',' << gap << ',' << s.window.begin << ',' << s.window.end << ','
@@ -240,8 +285,19 @@ public:
           << (s.samples.empty()?NAN:1000*seam_error::norm(seam_error::sub(s.samples.back().actual,s.reference.end))) << ','
           << (s.goal?uuid(*s.goal):"none") << ',' << 1000*command_path.rmse() << ','
           << (command_path.count?1000*command_path.maximum:NAN) << ',' << peak_elapsed << ','
-          << 1000*command_at_peak << ',' << 1000*tracking_at_peak << '\n';
+          << 1000*command_at_peak << ',' << 1000*tracking_at_peak
+          << ',' << peak.station << ',' << peak.percent;
+      for (double x:target_mm) summary << ',' << x;
+      for (double x:peak.delta) summary << ',' << x;
+      summary << ',' << peak.left << '\n';
       summary.close();
+      if (geometry.count) {
+        RCLCPP_INFO(node->get_logger(),
+            "SOLDER_PEAK c=%d pad=%d valid=%d t=%.6fs error=%.6fmm station=%.4fmm (%.2f%%) "
+            "ref_world_mm=(%.4f,%.4f,%.4f) delta_mm=(%+.5f,%+.5f,%+.5f) left_mm=%+.5f",
+            s.component,s.pad,valid,peak_elapsed,1000*geometry.maximum,peak.station,peak.percent,
+            target_mm[0],target_mm[1],target_mm[2],peak.delta[0],peak.delta[1],peak.delta[2],peak.left);
+      }
       RCLCPP_INFO(node->get_logger(),
           "UR3E_AB pad=%d valid=%d command_RMSE_mm=%.6f command_MAX_mm=%.6f peak_s=%.6f command_at_peak_mm=%.6f tracking_at_peak_mm=%.6f",
           s.pad,valid,1000*command_path.rmse(),command_path.count?1000*command_path.maximum:NAN,
