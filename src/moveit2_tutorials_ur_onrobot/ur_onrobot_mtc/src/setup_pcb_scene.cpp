@@ -258,9 +258,9 @@ private:
     constexpr double pcb_sy = pcb::board_y;   // 150 mm
     constexpr double pcb_sz = pcb::board_z;   // 5 mm
 
-    constexpr double component_sx = pcb::component_x;  // 12 mm
-    constexpr double component_sy = pcb::component_y;  // 22 mm
-    constexpr double component_sz = pcb::component_z;  // 14 mm
+    constexpr double component_sx = pcb::component_x;  // 18 mm
+    constexpr double component_sy = pcb::component_y;  // 33 mm
+    constexpr double component_sz = pcb::component_z;  // 21 mm
 
     // Raise the complete PCB work surface.
     const double pcb_base_z = table_top_ + pcb_lift_;
@@ -270,6 +270,8 @@ private:
     // Source components remain on the table.
     const double component_source_z =
         table_top_ + 0.5 * component_sz + pcb::placement_clearance;
+
+    const double cylinder_source_z = table_top_ + 0.5 * pcb::cylinder_height + pcb::placement_clearance;
 
     // Placement target follows the lifted PCB.
     const double component_target_z =
@@ -314,12 +316,12 @@ private:
         shape_msgs::msg::SolidPrimitive primitive;
         primitive.type = shape_msgs::msg::SolidPrimitive::CYLINDER;
         primitive.dimensions.clear();
-        primitive.dimensions.push_back(component_sz);
-        primitive.dimensions.push_back(pcb::component_y / 2.0);
+        primitive.dimensions.push_back(pcb::cylinder_height);
+        primitive.dimensions.push_back(pcb::cylinder_diameter / 2.0);
 
         cylinder.primitives.push_back(primitive);
         cylinder.pose = makePose(
-            source_x, source_y[i], component_source_z);
+            source_x, source_y[i], cylinder_source_z);
         cylinder.primitive_poses.push_back(makePose(0.0, 0.0, 0.0));
         cylinder.operation = moveit_msgs::msg::CollisionObject::ADD;
         objects.push_back(cylinder);
@@ -367,9 +369,9 @@ private:
     // Slot centres are target coordinates, not extra collision objects.
     const auto& slots = pcb::slots;
 
-    constexpr double pad_dx = pcb::pad_dx;
-    constexpr double pad_sx = pcb::pad_x;
-    constexpr double pad_sy = pcb::pad_y;
+
+
+
     constexpr double pad_sz = pcb::pad_z;
 
     // Visual recess around each component position.
@@ -401,10 +403,10 @@ private:
         cylinder.id = id;
         cylinder.type = visualization_msgs::msg::Marker::CYLINDER;
         cylinder.action = visualization_msgs::msg::Marker::ADD;
-        cylinder.pose = makePose(source_x, source_y[i], component_source_z);
-        cylinder.scale.x = pcb::component_y + 0.0002;
-        cylinder.scale.y = pcb::component_y + 0.0002;
-        cylinder.scale.z = component_sz + 0.0002;
+        cylinder.pose = makePose(source_x, source_y[i], cylinder_source_z);
+        cylinder.scale.x = pcb::cylinder_diameter + 0.0002;
+        cylinder.scale.y = pcb::cylinder_diameter + 0.0002;
+        cylinder.scale.z = pcb::cylinder_height + 0.0002;
         cylinder.color.r = 0.95f;
         cylinder.color.g = 0.05f;
         cylinder.color.b = 0.05f;
@@ -473,6 +475,7 @@ private:
     for (std::size_t i = 0; i < slots.size(); ++i) {
       const double slot_x = pcb_x_ + slots[i][0];
       const double slot_y = pcb_y_ + slots[i][1];
+      const double pad_dx = i == 2 ? 0.011 : pcb::pad_dx;
       const double pad_left_x = slot_x - pad_dx;
       const double pad_right_x = slot_x + pad_dx;
       const double bend = (slot_y >= pcb_y_) ? 0.012 : -0.012;
@@ -502,8 +505,13 @@ private:
     for (std::size_t i = 0; i < slots.size(); ++i) {
       const double slot_x = pcb_x_ + slots[i][0];
       const double slot_y = pcb_y_ + slots[i][1];
-      const double pocket_sx = component_sx + 2.0 * recess_margin_x;
-      const double pocket_sy = component_sy + 2.0 * recess_margin_y;
+      const double pad_dx = i == 2 ? 0.011 : pcb::pad_dx;
+      const double pad_sx = i == 2 ? 0.006 : pcb::pad_x;
+      const double pad_sy = i == 2 ? 0.005 : pcb::pad_y;
+      const double footprint_x = i == 2 ? 0.012 : component_sx;
+      const double footprint_y = i == 2 ? 0.022 : component_sy;
+      const double pocket_sx = footprint_x + 2.0 * recess_margin_x;
+      const double pocket_sy = footprint_y + 2.0 * recess_margin_y;
 
       // Dark centre plate gives a visually recessed area in RViz.
       markers.markers.push_back(makeCubeMarker(
@@ -542,13 +550,14 @@ private:
         const double sign = (pad == 0) ? -1.0 : 1.0;
         markers.markers.push_back(makeCubeMarker(
             marker_id++, "pcb_pads",
-            slot_x + sign * pad_dx, slot_y, pad_z,
-            pad_sx, pad_sy, pad_sz,
+            slot_x + sign * pad_dx, slot_y,
+            i == 2 ? pad_z : pcb_top_z + 0.5 * pcb::placement_clearance,
+            pad_sx, pad_sy, i == 2 ? pad_sz : pcb::placement_clearance,
             1.0f, 0.65f, 0.05f));
       }
 
-      const double hx = 0.5 * component_sx + 0.003;
-      const double hy = 0.5 * component_sy + 0.003;
+      const double hx = 0.5 * footprint_x + 0.003;
+      const double hy = 0.5 * footprint_y + 0.003;
       std::vector<geometry_msgs::msg::Point> footprint = {
         makePoint(slot_x - hx, slot_y - hy, visual_z),
         makePoint(slot_x + hx, slot_y - hy, visual_z),
@@ -570,7 +579,7 @@ private:
           get_logger(),
           "slot_%zu target=(%.4f %.4f %.4f), pads=(%.4f %.4f)/(%.4f %.4f)",
           i + 1,
-          slot_x, slot_y, component_target_z,
+          slot_x, slot_y, i == 2 ? pcb_center_z + pcb::componentOffset(i)[2] : component_target_z,
           slot_x - pad_dx, slot_y,
           slot_x + pad_dx, slot_y);
     }

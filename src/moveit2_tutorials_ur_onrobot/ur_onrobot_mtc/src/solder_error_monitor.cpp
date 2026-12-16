@@ -190,7 +190,7 @@ public:
     {std::lock_guard<std::mutex> lock(mutex);result=std::move(session);}
     if (!result) return;
     const auto& s=*result;
-    seam_error::Statistics geometry,tracking;
+    seam_error::Statistics geometry,tracking,command_path;
     const double duration=s.window.end-s.window.begin;
     double gap=duration,coverage=0;
     if (!s.samples.empty()) {
@@ -199,25 +199,38 @@ public:
       for (std::size_t i=1;i<s.samples.size();++i)
         gap=std::max(gap,s.samples[i].time-s.samples[i-1].time);
     }
-    for (const auto& sample:s.samples) {geometry.add(sample.error);tracking.add(sample.tracking);}
+    // Evaluate desired tip against the same reference, at the same sample times.
+    // Keep feedback callbacks, measured samples and validity thresholds unchanged.
+    double peak_elapsed=NAN, command_at_peak=NAN, tracking_at_peak=NAN;
+    for (const auto& sample:s.samples) {
+      const double cmd=s.reference.distance(sample.desired);
+      if (!geometry.count || sample.error>geometry.maximum) {
+        peak_elapsed=sample.time-s.window.begin;
+        command_at_peak=cmd;
+        tracking_at_peak=sample.tracking;
+      }
+      geometry.add(sample.error);
+      tracking.add(sample.tracking);
+      command_path.add(cmd);
+    }
     const bool valid=succeeded && s.samples.size()>=2 && coverage>=s.min_coverage &&
                      gap<=s.max_gap_limit && !s.overflow && s.rejected==0;
     try {
       std::ofstream csv(s.file+".csv");
       csv.exceptions(std::ios::failbit|std::ios::badbit);
       csv << std::setprecision(12)
-          << "time_from_start_s,weld_elapsed_s,actual_x_m,actual_y_m,actual_z_m,desired_x_m,desired_y_m,desired_z_m,nearest_x_m,nearest_y_m,nearest_z_m,geometric_error_mm,tracking_error_mm\n";
+          << "time_from_start_s,weld_elapsed_s,actual_x_m,actual_y_m,actual_z_m,desired_x_m,desired_y_m,desired_z_m,nearest_x_m,nearest_y_m,nearest_z_m,geometric_error_mm,tracking_error_mm,command_path_mm\n";
       for (const auto& v:s.samples) {
         csv << v.time << ',' << v.time-s.window.begin;
         for (auto point_value:{v.actual,v.desired,v.nearest})
           for (double x:point_value) csv << ',' << x;
-        csv << ',' << 1000*v.error << ',' << 1000*v.tracking << '\n';
+        csv << ',' << 1000*v.error << ',' << 1000*v.tracking << ',' << 1000*s.reference.distance(v.desired) << '\n';
       }
       csv.close();
       std::ofstream summary(s.file+"_summary.csv");
       summary.exceptions(std::ios::failbit|std::ios::badbit);
       summary << std::setprecision(12)
-          << "component,pad,reference,execution_success,data_valid,samples,rejected,overflow,time_coverage,max_gap_s,weld_begin_s,weld_end_s,rmse_mm,max_error_mm,tracking_rmse_mm,tracking_max_mm,start_error_mm,end_error_mm,goal_id\n"
+          << "component,pad,reference,execution_success,data_valid,samples,rejected,overflow,time_coverage,max_gap_s,weld_begin_s,weld_end_s,rmse_mm,max_error_mm,tracking_rmse_mm,tracking_max_mm,start_error_mm,end_error_mm,goal_id,command_rmse_mm,command_max_mm,peak_elapsed_s,command_at_peak_mm,tracking_at_peak_mm\n"
           << s.component << ',' << s.pad << ',' << (s.reference.circular?"circle":"segment") << ','
           << succeeded << ',' << valid << ',' << s.samples.size() << ',' << s.rejected << ',' << s.overflow << ','
           << coverage << ',' << gap << ',' << s.window.begin << ',' << s.window.end << ','
@@ -225,8 +238,14 @@ public:
           << 1000*tracking.rmse() << ',' << (tracking.count?1000*tracking.maximum:NAN) << ','
           << (s.samples.empty()?NAN:1000*seam_error::norm(seam_error::sub(s.samples.front().actual,s.reference.start))) << ','
           << (s.samples.empty()?NAN:1000*seam_error::norm(seam_error::sub(s.samples.back().actual,s.reference.end))) << ','
-          << (s.goal?uuid(*s.goal):"none") << '\n';
+          << (s.goal?uuid(*s.goal):"none") << ',' << 1000*command_path.rmse() << ','
+          << (command_path.count?1000*command_path.maximum:NAN) << ',' << peak_elapsed << ','
+          << 1000*command_at_peak << ',' << 1000*tracking_at_peak << '\n';
       summary.close();
+      RCLCPP_INFO(node->get_logger(),
+          "UR3E_AB pad=%d valid=%d command_RMSE_mm=%.6f command_MAX_mm=%.6f peak_s=%.6f command_at_peak_mm=%.6f tracking_at_peak_mm=%.6f",
+          s.pad,valid,1000*command_path.rmse(),command_path.count?1000*command_path.maximum:NAN,
+          peak_elapsed,1000*command_at_peak,1000*tracking_at_peak);
       RCLCPP_INFO(node->get_logger(),
           "SOLDER ERROR c=%d pad=%d valid=%d execution=%d N=%zu coverage=%.3f max_gap=%.4fs RMSE=%.6fmm MAX=%.6fmm tracking_RMSE=%.6fmm CSV=%s.csv",
           s.component,s.pad,valid,succeeded,s.samples.size(),coverage,gap,1000*geometry.rmse(),

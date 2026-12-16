@@ -31,6 +31,8 @@
 #include <chrono>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
+#include <string>
 #include <future>
 #include <map>
 #include <set>
@@ -234,7 +236,7 @@ public:
         if (completed_.count(i)) throw std::runtime_error("Component already soldered in this session");
         const std::string component_id = "component_" + std::to_string(i);
         if (i == 3)
-          requireCylinder(component_id, pcb::component_z, pcb::component_y / 2.0);
+          requireCylinder(component_id, pcb::cylinder_height, pcb::cylinder_diameter / 2.0);
         else
           requireBox(component_id, 0, {pcb::component_x, pcb::component_y, pcb::component_z});
       }
@@ -856,9 +858,20 @@ private:
     run(group, result);
   }
 
+  // Opt in only for fake-hardware tests. The default preserves original timing.
+  static std::string weldTestProfile()
+  {
+    const char* mode = std::getenv("UR3E_SIM_PROFILE");
+    const std::string value = mode ? mode : "baseline";
+    if (value != "baseline" && value != "fine" && value != "slow")
+      throw std::invalid_argument("UR3E_SIM_PROFILE: expected baseline, fine or slow");
+    return value;
+  }
+
   bool planCartesian(Group& group, const std::vector<Transform>& targets,
                      const moveit::core::RobotState& start, Group::Plan& result,
-                     bool log_incomplete = true, std::size_t* seam_start_index = nullptr)
+                     bool log_incomplete = true, std::size_t* seam_start_index = nullptr,
+                     double cartesian_step = 0.002)
   {
     if (targets.empty()) return false;
     if (seam_start_index) {
@@ -873,7 +886,12 @@ private:
       down.setRobotTrajectoryMsg(start, descent.trajectory_);
       if (down.getWayPointCount()<2) return false;
       const std::vector<Transform> weld_targets(targets.begin()+1, targets.end());
-      if (!planCartesian(group, weld_targets, down.getLastWayPoint(), weld, log_incomplete))
+      const std::string profile = weldTestProfile();
+      const bool line = targets.size() == 2;
+      const bool slow = line && profile == "slow";
+      const double step = line && profile != "baseline" ? 0.0005 : 0.002;
+      if (!planCartesian(group, weld_targets, down.getLastWayPoint(), weld,
+                         log_incomplete, nullptr, step))
         return false;
       robot_trajectory::RobotTrajectory seam(group.getRobotModel(), group.getName());
       seam.setRobotTrajectoryMsg(down.getLastWayPoint(), weld.trajectory_);
@@ -886,7 +904,7 @@ private:
       for (std::size_t i=1;i<seam.getWayPointCount();++i)
         combined.addSuffixWayPoint(seam.getWayPoint(i),0.0);
       trajectory_processing::IterativeParabolicTimeParameterization timing;
-      if (!timing.computeTimeStamps(combined,0.10,0.10)) return false;
+      if (!timing.computeTimeStamps(combined, slow ? 0.05 : 0.10, slow ? 0.025 : 0.10)) return false;
       moveit::core::robotStateToRobotStateMsg(start,result.start_state_);
       combined.getRobotTrajectoryMsg(result.trajectory_);
       std::vector<double> times;
@@ -902,7 +920,7 @@ private:
     waypoints.reserve(targets.size());
     for (const auto& target : targets) waypoints.push_back(pose(target));
     moveit_msgs::msg::RobotTrajectory message;
-    const double fraction = group.computeCartesianPath(waypoints, 0.002, 1.5, message, true);
+    const double fraction = group.computeCartesianPath(waypoints, cartesian_step, 1.5, message, true);
     if (!std::isfinite(fraction) || fraction < 0.999 || message.joint_trajectory.points.empty()) {
       if (log_incomplete)
         RCLCPP_WARN(node_->get_logger(), "SOLDER Cartesian plan incomplete: group=%s fraction=%.4f",
@@ -1414,7 +1432,12 @@ private:
     const double component_y = dimensions[shape_msgs::msg::SolidPrimitive::BOX_Y];
     const Eigen::Vector3d component_reference = vector(pcb::componentOffset(component - 1));
     const Eigen::Vector3d pad_reference = vector(pcb::padOffset(component - 1, pad));
-    const Eigen::Vector3d pad_offset = pad_reference - component_reference;
+    Eigen::Vector3d pad_offset = pad_reference - component_reference;
+    // Local bottom plane of the placed box, independent of world Z and PCB lift.
+    const double box_height = dimensions[shape_msgs::msg::SolidPrimitive::BOX_Z];
+    if (!std::isfinite(box_height) || box_height <= 0.0)
+      throw std::runtime_error("Invalid box height: " + object_id);
+    pad_offset.z() = -0.5 * box_height;
 
     // The pad offset tells which side of the component contains this pad.
     // The weld stroke follows that side's edge, perpendicular to the offset.
@@ -1442,18 +1465,14 @@ private:
         pad_center - half_edge,
         pad_center + half_edge};
 
-    // Shift the simulated weld seam 2 mm along world X, away from the
-    // component. Pad 1 in the current scene is on negative X, so its seam
-    // moves toward -X; the opposite pad moves toward +X.
-    constexpr double weld_x_offset = 0.0003;
-    const double outward_x = pad_center.x() - component_pose.translation().x();
-    const double x_sign = outward_x < 0.0 ? -1.0 : 1.0;
-    const Eigen::Vector3d weld_shift(x_sign * weld_x_offset, 0.0, 0.0);
-    for (auto& point : pad_edge_points) point += weld_shift;
+    // padOffset already includes the 1 mm local gap. Do not shift in world X.
+    const double gap = std::abs(pad_offset.x()) - 0.5 * component_x;
+    if (std::abs(gap - pcb::edge_gap) > 1e-8 || component_y < component_x)
+      throw std::runtime_error("Unexpected rectangular component geometry, restart the PCB scene");
 
     RCLCPP_INFO(node_->get_logger(),
-                "SOLDER PAD EDGE component=%d pad=%zu length=%.4f x_offset=%.4f start=(%.4f %.4f %.4f) end=(%.4f %.4f %.4f)",
-                component, pad + 1, edge_length, weld_shift.x(),
+                "SOLDER PAD EDGE component=%d pad=%zu length=%.4f edge_gap_mm=%.3f tip_z_local_mm=%.3f start=(%.4f %.4f %.4f) end=(%.4f %.4f %.4f)",
+                component, pad + 1, edge_length, 1000.0 * gap, 1000.0 * pad_offset.z(),
                 pad_edge_points.front().x(), pad_edge_points.front().y(), pad_edge_points.front().z(),
                 pad_edge_points.back().x(), pad_edge_points.back().y(), pad_edge_points.back().z());
     solderPath(group, board, hand_to_tip, component, pad, solderer,
@@ -1488,7 +1507,7 @@ private:
     constexpr double seam_radial_offset = 0.002;  // 2 mm outside the cylinder surface
     const double path_radius = radius + seam_radial_offset;
     const Eigen::Vector3d seam_center =
-        cylinder.translation() - cylinder_axis * (pcb::component_z / 2.0);
+        cylinder.translation() - cylinder_axis * (pcb::cylinder_height / 2.0);
     RCLCPP_INFO(node_->get_logger(),
                 "SOLDER CIRCULAR GEOMETRY component_center=(%.4f %.4f %.4f) axis=(%.3f %.3f %.3f) radius=%.4f path_radius=%.4f radial_offset=%.4f seam_center=(%.4f %.4f %.4f)",
                 cylinder.translation().x(), cylinder.translation().y(), cylinder.translation().z(),
@@ -1716,7 +1735,16 @@ private:
                ? "APPROACH_CIRCULAR_SEAM " + std::to_string(component)
                : "APPROACH_PAD " + std::to_string(component) + ":" + std::to_string(pad + 1));
     run(group, best.transfer);
-    // Reference is the intended seam (including existing 2 mm offsets), not
+    if (!circular_seam) {
+      const auto mode = weldTestProfile();
+      const auto count = best.descent.trajectory_.joint_trajectory.points.size();
+      RCLCPP_INFO(node_->get_logger(),
+                  "UR3E_AB profile=%s pad=%zu weld_knots=%zu boundary=%zu",
+                  mode.c_str(), static_cast<std::size_t>(pad + 1),
+                  count > best.seam_start_index ? count - best.seam_start_index : 0u,
+                  static_cast<std::size_t>(best.seam_start_index));
+    }
+    // Reference is the intended seam (including the configured shift), not
     // the TCP marker or the points returned by the planner. Controller actual
     // feedback is transformed through FK and the measured tool attachment.
     seam_error::Reference reference;
