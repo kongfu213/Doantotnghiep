@@ -101,9 +101,54 @@ def batch(root,mode,rows,node,pub,String,rclpy):
                 os.killpg(process.pid,signal.SIGINT)
                 process.wait(timeout=45)
 
+def preflight(node, rclpy):
+    from controller_manager_msgs.srv import ListControllers, ListHardwareComponents
+    from control_msgs.action import FollowJointTrajectory
+    from rclpy.action import ActionClient
+
+    def query(kind, name):
+        client = node.create_client(kind, '/controller_manager/'+name)
+        try:
+            if not client.wait_for_service(timeout_sec=8):
+                sys.exit('Missing controller_manager service: '+name)
+            future = client.call_async(kind.Request())
+            rclpy.spin_until_future_complete(node, future, timeout_sec=8)
+            if not future.done(): sys.exit('Timeout: '+name)
+            return future.result()
+        finally:
+            node.destroy_client(client)
+
+    if node.get_node_names().count('controller_manager') != 1:
+        sys.exit('Expected one controller_manager. Check the fake stack and ROS domain.')
+    hardware = query(ListHardwareComponents, 'list_hardware_components').component
+    if not hardware: sys.exit('Cannot verify fake hardware')
+    for h in hardware:
+        plugin = getattr(h,'plugin_name','') or getattr(h,'class_type','')
+        if plugin not in ('mock_components/GenericSystem','fake_components/GenericSystem',
+                          'test_hardware_components/TestSingleJointActuator'):
+            sys.exit('Unverified hardware: '+h.name+' '+plugin)
+    expected = [side+'_'+kind+'_trajectory_controller' for side in ('left','right')
+                for kind in ('joint','finger_width')]
+    deadline = time.monotonic()+30
+    while True:
+        states = {c.name:c.state for c in query(ListControllers,'list_controllers').controller}
+        bad = [c+'='+states.get(c,'missing') for c in expected if states.get(c)!='active']
+        if not bad: break
+        if time.monotonic()>=deadline: sys.exit('Controller check failed: '+', '.join(bad))
+        print('Waiting:', ', '.join(bad), flush=True)
+        time.sleep(2)
+    for c in expected:
+        name = '/'+c+'/follow_joint_trajectory'
+        action = ActionClient(node, FollowJointTrajectory, name)
+        try:
+            if not action.wait_for_server(timeout_sec=8): sys.exit('Unavailable action: '+name)
+        finally:
+            action.destroy()
+    print('Fake hardware and 4 controllers ready', flush=True)
+
 def main():
-    if sys.argv[1:]!=['--fake'] or os.getenv('ROS_DOMAIN_ID')!='71' or os.getenv('ROS_LOCALHOST_ONLY')!='1':
-        sys.exit('Use --fake only on an isolated fake stack, ROS_DOMAIN_ID=71 ROS_LOCALHOST_ONLY=1')
+    if sys.argv[1:]!=['--fake']:
+        sys.exit('Use --fake only on a dedicated simulation graph')
     import rclpy
     from std_msgs.msg import String
     rclpy.init(args=[])
@@ -117,7 +162,8 @@ def main():
         for mode in MODES:
             time.sleep(3)
             if pub.get_subscription_count(): sys.exit('Stop existing command server first')
-            if 'move_group' not in node.get_node_names(): sys.exit('Start MoveIt in domain 71 first')
+            if 'move_group' not in node.get_node_names(): sys.exit('Start MoveIt in the same ROS domain first')
+            preflight(node,rclpy)
             batch(root,mode,rows,node,pub,String,rclpy)
     finally:
         node.destroy_node()
