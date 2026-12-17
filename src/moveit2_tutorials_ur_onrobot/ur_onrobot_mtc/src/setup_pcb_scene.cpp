@@ -11,6 +11,7 @@
 #include <visualization_msgs/msg/marker.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <memory>
@@ -286,7 +287,9 @@ private:
     if (prepare_table_) {
       objects.push_back(makeBox("table", 1.0, 1.0, 0.10,
                                0.0, 0.0, table_top_ - 0.05));
+      const auto known = planning_scene_interface_.getKnownObjectNames();
       for (const auto* id : {"stack_A", "stack_B", "stack_C", "stack_D"}) {
+        if (std::find(known.begin(), known.end(), id) == known.end()) continue;
         moveit_msgs::msg::CollisionObject old;
         old.header.frame_id = frame_id_; old.id = id;
         old.operation = moveit_msgs::msg::CollisionObject::REMOVE;
@@ -340,7 +343,12 @@ private:
     objects.push_back(makeSolderTool("solder_tool", solder_handle_x, solder_y));
 
     if (!planning_scene_interface_.applyCollisionObjects(objects)) {
-      RCLCPP_ERROR(get_logger(), "Failed to apply PCB scene collision objects");
+      if (++failed_attempts_ < 8) {
+        RCLCPP_WARN(get_logger(), "PCB scene apply failed (%d/8), retrying", failed_attempts_);
+        spawn_timer_->reset();
+      } else {
+        RCLCPP_ERROR(get_logger(), "Failed to apply PCB scene collision objects after 8 attempts");
+      }
       return;
     }
 
@@ -663,6 +671,7 @@ private:
     RCLCPP_INFO(get_logger(), "==========================================");
   }
 
+  int failed_attempts_{0};
   bool show_tool_overlay_{true};
   bool prepare_table_{false};
   std::string frame_id_;
