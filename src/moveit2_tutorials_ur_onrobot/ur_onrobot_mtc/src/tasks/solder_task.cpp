@@ -868,10 +868,55 @@ private:
     return value;
   }
 
+  // The Cartesian service may resample the path. Keep its feasibility check,
+  // then solve each line station explicitly before the final joint retiming.
+  static std::size_t weldIntervals(double length, double limit)
+  {
+    // Leave 10 um for IK residuals, including when length is a multiple of limit.
+    return static_cast<std::size_t>(std::ceil(length / (limit - 1e-5)));
+  }
+
+  bool appendLine(Group& group, const planning_scene::PlanningScenePtr& scene,
+                  const Transform& first, const Transform& last, double limit,
+                  robot_trajectory::RobotTrajectory& path)
+  {
+    const auto* joints=group.getRobotModel()->getJointModelGroup(group.getName());
+    const auto link=group.getEndEffectorLink();
+    const Eigen::Vector3d delta=last.translation()-first.translation();
+    if (!scene || !joints || link.empty() || !delta.allFinite() || delta.norm()<1e-9 ||
+        !first.linear().isApprox(last.linear(),1e-8)) return false;
+    const auto intervals=weldIntervals(delta.norm(),limit);
+    for (std::size_t i=1;i<=intervals;++i) {
+      Transform goal=first;
+      goal.translation()+=delta*(static_cast<double>(i)/intervals);
+      const auto& prev=path.getLastWayPoint();
+      moveit::core::RobotState next(prev);
+      if (!next.setFromIK(joints,goal,link,0.05)) return false;
+      next.update();
+      if (!next.satisfiesBounds(joints) || scene->isStateColliding(next,"",false)) return false;
+      // Reject IK branch changes and check between adjacent solutions.
+      double jump=0;
+      for (const auto& name:joints->getVariableNames())
+        jump=std::max(jump,std::abs(next.getVariablePosition(name)-prev.getVariablePosition(name)));
+      if (!std::isfinite(jump) || jump>0.25) return false;
+      moveit::core::RobotState mid(prev);
+      const int checks=std::max(2,static_cast<int>(std::ceil(jump/0.01)));
+      for (int k=1;k<checks;++k) {
+        prev.interpolate(next,static_cast<double>(k)/checks,mid);
+        mid.update();
+        if (!mid.satisfiesBounds(joints) || scene->isStateColliding(mid,"",false)) return false;
+      }
+      path.addSuffixWayPoint(next,0.0);
+    }
+    return true;
+  }
+
   bool planCartesian(Group& group, const std::vector<Transform>& targets,
                      const moveit::core::RobotState& start, Group::Plan& result,
                      bool log_incomplete = true, std::size_t* seam_start_index = nullptr,
-                     double cartesian_step = 0.002)
+                     double cartesian_step = 0.002,
+                     const planning_scene::PlanningScenePtr& scene = {},
+                     const Transform* tool = nullptr, double* max_gap = nullptr)
   {
     if (targets.empty()) return false;
     if (seam_start_index) {
@@ -889,7 +934,7 @@ private:
       const std::string profile = weldTestProfile();
       const bool line = targets.size() == 2;
       const bool slow = line && profile == "slow";
-      const double step = line && profile != "baseline" ? 0.0005 : 0.002;
+      const double step = line && profile != "baseline" ? 0.0005 : (line ? 0.001 : 0.002);
       if (!planCartesian(group, weld_targets, down.getLastWayPoint(), weld,
                          log_incomplete, nullptr, step))
         return false;
@@ -901,8 +946,13 @@ private:
         combined.addSuffixWayPoint(down.getWayPoint(i),0.0);
       const std::size_t boundary=combined.getWayPointCount()-1;
       // The first weld point is the shared end of descent, so append it once.
-      for (std::size_t i=1;i<seam.getWayPointCount();++i)
-        combined.addSuffixWayPoint(seam.getWayPoint(i),0.0);
+      if (line) {
+        if (!tool || !appendLine(group,scene,targets.front(),targets.back(),step,combined))
+          return false;
+      } else {
+        for (std::size_t i=1;i<seam.getWayPointCount();++i)
+          combined.addSuffixWayPoint(seam.getWayPoint(i),0.0);
+      }
       trajectory_processing::IterativeParabolicTimeParameterization timing;
       if (!timing.computeTimeStamps(combined, slow ? 0.05 : 0.10, slow ? 0.025 : 0.10)) return false;
       moveit::core::robotStateToRobotStateMsg(start,result.start_state_);
@@ -912,6 +962,29 @@ private:
         times.push_back(waypoint.time_from_start.sec + 1e-9*waypoint.time_from_start.nanosec);
       try { (void)seam_error::weldWindowFromIndex(times,boundary); }
       catch (const std::invalid_argument&) { return false; }
+      if (line) {
+        // Verify the actual serialized joint positions using the solder tip offset.
+        robot_trajectory::RobotTrajectory sent(group.getRobotModel(),group.getName());
+        sent.setRobotTrajectoryMsg(start,result.trajectory_);
+        const Transform a=targets.front()*(*tool), b=targets.back()*(*tool);
+        const auto n=weldIntervals((targets.back().translation()-targets.front().translation()).norm(),step);
+        if (!n || sent.getWayPointCount()!=boundary+1+n) return false;
+        Eigen::Vector3d previous=Eigen::Vector3d::Zero();
+        double largest=0;
+        for (std::size_t i=0;i<=n;++i) {
+          moveit::core::RobotState state(sent.getWayPoint(boundary+i));
+          state.update();
+          const Transform tcp=state.getGlobalLinkTransform(group.getEndEffectorLink())*(*tool);
+          const Eigen::Vector3d expected=a.translation()+
+              (b.translation()-a.translation())*(static_cast<double>(i)/n);
+          if (!tcp.matrix().allFinite() || (tcp.translation()-expected).norm()>0.00005)
+            return false;
+          if (i) largest=std::max(largest,(tcp.translation()-previous).norm());
+          previous=tcp.translation();
+        }
+        if (largest>step+1e-10) return false;
+        if (max_gap) *max_gap=largest;
+      }
       *seam_start_index=boundary;
       return true;
     }
@@ -1010,6 +1083,7 @@ private:
     Transform contact;
     Group::Plan transfer;
     Group::Plan descent;
+    double max_weld_gap=0;
     std::size_t seam_start_index = 0;
     Eigen::Vector3d direction = Eigen::Vector3d::Zero();
     double clearance = 0.0;
@@ -1247,6 +1321,7 @@ private:
  
   void planPadApproach(Group& group, const planning_scene::PlanningScenePtr& scene,
                        const Transform& above, const std::vector<Transform>& contact_path,
+                       const Transform& hand_to_tip,
                        std::vector<PadPlanCandidate>& candidates,
                        PadSearchStats& stats, const Eigen::Vector3d& direction,
                        double tilt_deg, int roll_deg, double clearance,
@@ -1279,7 +1354,8 @@ private:
       // Check the complete descent and solder stroke with the iron attached.
       Group::Plan contact_plan;
       std::size_t checked_boundary=0;
-      if (!planCartesian(group, contact_path, candidate, contact_plan, true, &checked_boundary)) continue;
+      if (!planCartesian(group, contact_path, candidate, contact_plan, true, &checked_boundary,
+                         0.002, scene, &hand_to_tip)) continue;
       ++stats.descents;
 
       const auto recordCandidate = [&](Group::Plan&& approach_plan,
@@ -1291,8 +1367,10 @@ private:
         transfer.setRobotTrajectoryMsg(start, approach_plan.trajectory_);
         if (!transfer.getWayPointCount()) return false;
         Group::Plan verified_contact;
+        double verified_gap=0;
         std::size_t seam_start_index=0;
-        if (!planCartesian(group, contact_path, transfer.getLastWayPoint(), verified_contact, true, &seam_start_index))
+        if (!planCartesian(group, contact_path, transfer.getLastWayPoint(), verified_contact, true, &seam_start_index,
+                           0.002, scene, &hand_to_tip, &verified_gap))
           return false;
 
         PadPlanCandidate option;
@@ -1301,6 +1379,7 @@ private:
         option.transfer = std::move(approach_plan);
         option.descent = std::move(verified_contact);
         option.seam_start_index = seam_start_index;
+        option.max_weld_gap=verified_gap;
         option.direction = direction;
         option.clearance = clearance;
         option.tilt_deg = tilt_deg;
@@ -1692,7 +1771,7 @@ private:
           if (contact_path.size() != contact_points.size()) continue;
           Transform above = contact_path.front();
           above.translation() += normal * height;
-          planPadApproach(group, scene, above, contact_path, candidates, stats,
+          planPadApproach(group, scene, above, contact_path, hand_to_tip, candidates, stats,
                           direction, tilt_deg, roll_deg, height,
                           rrt_transfer_only);
         }
@@ -1739,10 +1818,11 @@ private:
       const auto mode = weldTestProfile();
       const auto count = best.descent.trajectory_.joint_trajectory.points.size();
       RCLCPP_INFO(node_->get_logger(),
-                  "UR3E_AB profile=%s pad=%zu weld_knots=%zu boundary=%zu",
+                  "UR3E_AB profile=%s pad=%zu weld_knots=%zu boundary=%zu max_tcp_step_mm=%.6f limit_mm=%.3f",
                   mode.c_str(), static_cast<std::size_t>(pad + 1),
                   count > best.seam_start_index ? count - best.seam_start_index : 0u,
-                  static_cast<std::size_t>(best.seam_start_index));
+                  static_cast<std::size_t>(best.seam_start_index),
+                  best.max_weld_gap*1000,mode=="baseline" ? 1.0 : 0.5);
     }
     // Reference is the intended seam (including the configured shift), not
     // the TCP marker or the points returned by the planner. Controller actual
