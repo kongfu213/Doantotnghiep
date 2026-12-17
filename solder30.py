@@ -64,6 +64,9 @@ def batch(root,mode,rows,node,pub,String,rclpy):
             while time.monotonic()<end:
                 if process.poll() is not None: raise RuntimeError(str(log))
                 buf+=stream.read()
+                for line in buf.splitlines():
+                    if any(err in line for err in ('Failed to apply PCB scene collision objects','Refusing to respawn PCB','Failed to initialize dual-arm scene')):
+                        raise RuntimeError(line+' -> '+str(log))
                 if predicate(buf): return buf
                 rclpy.spin_once(node,timeout_sec=0.2)
             raise TimeoutError(str(log))
@@ -76,6 +79,7 @@ def batch(root,mode,rows,node,pub,String,rclpy):
             buf=wait(lambda s: ok in s or fail in s,900)
             return ok in buf,buf
         try:
+            print(mode,'Waiting for MoveIt PCB scene and command server...',flush=True)
             wait(lambda s:'PCB SOLDER SCENE V3 READY' in s and 'READY: run' in s
                  and pub.get_subscription_count()==1,120)
             for i in range(1,11):
