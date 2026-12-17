@@ -1,0 +1,122 @@
+"""Run on a dedicated ROS 2 fake hardware domain with control and MoveIt already running."""
+import csv, os, re, signal, statistics, subprocess, sys, time, math
+from pathlib import Path
+
+MODES = ('A70', 'BALANCED', 'TCP')
+METRICS = 'tcp_m joint_rad duration_s smoothness score rmse_mm max_error_mm tracking_rmse_mm command_rmse_mm max_left_mm max_right_mm sampled_travel_mm length_delta_mm'.split()
+
+def write(path, rows):
+    temp = path.with_suffix('.tmp')
+    with temp.open('w', newline='') as f:
+        w = csv.DictWriter(f, list(dict.fromkeys(k for row in rows for k in row)))
+        w.writeheader()
+        w.writerows(rows)
+    temp.replace(path)
+
+def collect(folder, mode, run, success, log):
+    data = []
+    for file in folder.glob('*_summary.csv'):
+        with file.open(newline='') as f:
+            data.extend(csv.DictReader(f))
+    for pad in ('1','2'):
+        matches = [d for d in data if d['component']=='2' and d['pad']==pad]
+        plans = re.findall(r'TRIAL_PLAN mode='+mode+' component=2 pad='+pad+r' ([^\n]+)',log)
+        steps = re.findall(r'UR3E_AB profile=baseline pad='+pad+r' .*?max_tcp_step_mm=([\d.]+) limit_mm=1\.000',log)
+        d = matches[0] if len(matches)==1 else {}
+        if len(plans)==1:
+            d.update(re.findall(r'(\w+)=([0-9.eE+-]+)',plans[0]))
+        if d.get('expected_mm'):
+            d['length_delta_mm']=float(d['sampled_travel_mm'])-float(d['expected_mm'])
+        valid = (success and len(plans)==len(steps)==1 and d.get('execution_success')=='1'
+                 and d.get('data_valid')=='1' and all(math.isfinite(float(d.get(k,'nan'))) for k in METRICS))
+        yield dict(mode=mode,run=run,command_ok=int(success),valid=int(valid),
+                   max_step_mm=steps[0] if steps else '', **dict(d,pad=pad))
+
+def save(root, rows):
+    write(root/'pads.csv',rows)
+    stats=[]
+    for mode in MODES:
+        for pad in ('1','2'):
+            group=[r for r in rows if r['mode']==mode and r['pad']==pad]
+            if not group: continue
+            good=[r for r in group if r['valid']]
+            row=dict(mode=mode,pad=pad,attempts=len(group),valid=len(good),valid_pct=100*len(good)/len(group))
+            for k in METRICS:
+                values=[float(r[k]) for r in good]
+                row[k+'_mean']=statistics.mean(values) if values else ''
+                row[k+'_sd']=statistics.stdev(values) if len(values)>1 else ''
+                row[k+'_max']=max(values) if values else ''
+            stats.append(row)
+    write(root/'stats.csv',stats)
+
+def batch(root,mode,rows,node,pub,String,rclpy):
+    folder=root/mode
+    folder.mkdir()
+    log=folder/'server.log'
+    env=dict(os.environ,UR3E_OBJECTIVE=mode,UR3E_SIM_PROFILE='baseline',RCUTILS_COLORIZED_OUTPUT='0')
+    with log.open('w') as out,log.open() as stream:
+        process=subprocess.Popen(['ros2','launch','ur_onrobot_mtc','pcb_solder.launch.py',
+            'execute:=true','pcb_lift:=0.04','measure_weld_error:=true','weld_error_output_dir:='+str(folder)],
+            stdout=out,stderr=subprocess.STDOUT,start_new_session=True,env=env)
+        def wait(predicate,seconds):
+            end=time.monotonic()+seconds
+            buf=''
+            while time.monotonic()<end:
+                if process.poll() is not None: raise RuntimeError(str(log))
+                buf+=stream.read()
+                if predicate(buf): return buf
+                rclpy.spin_once(node,timeout_sec=0.2)
+            raise TimeoutError(str(log))
+        def command(cmd):
+            if pub.get_subscription_count()!=1: raise RuntimeError('Expected one /robot_command subscriber')
+            stream.read()
+            pub.publish(String(data=cmd))
+            ok='COMMAND SUCCESS: '+cmd
+            fail='COMMAND FAILED: '+cmd
+            buf=wait(lambda s: ok in s or fail in s,900)
+            return ok in buf,buf
+        try:
+            wait(lambda s:'PCB SOLDER SCENE V3 READY' in s and 'READY: run' in s
+                 and pub.get_subscription_count()==1,120)
+            for i in range(1,11):
+                print(mode,i,'/10',flush=True)
+                trial=folder/f'run_{i:02}'
+                trial.mkdir()
+                ok,buf=command('solder 2')
+                (trial/'trial.log').write_text(buf)
+                for file in folder.glob('*.csv'): file.rename(trial/file.name)
+                pair=list(collect(trial,mode,i,ok,buf))
+                rows.extend(pair)
+                save(root,rows)
+                print('Valid pads:',sum(r['valid'] for r in pair),flush=True)
+                if not command('reset')[0]: raise RuntimeError('Reset failed: '+str(log))
+                if ok and any('tcp_m' not in r or r['max_step_mm']=='' or 'data_valid' not in r for r in pair):
+                    raise RuntimeError('Check build, profile and CSV: '+str(log))
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid,signal.SIGINT)
+                process.wait(timeout=45)
+
+def main():
+    if sys.argv[1:]!=['--fake'] or os.getenv('ROS_DOMAIN_ID')!='71' or os.getenv('ROS_LOCALHOST_ONLY')!='1':
+        sys.exit('Use --fake only on an isolated fake stack, ROS_DOMAIN_ID=71 ROS_LOCALHOST_ONLY=1')
+    import rclpy
+    from std_msgs.msg import String
+    rclpy.init(args=[])
+    node=rclpy.create_node('solder_trials')
+    pub=node.create_publisher(String,'/robot_command',10)
+    root=Path.home()/time.strftime('solder30_%Y%m%d_%H%M%S')
+    root.mkdir()
+    print(root,flush=True)
+    rows=[]
+    try:
+        for mode in MODES:
+            time.sleep(3)
+            if pub.get_subscription_count(): sys.exit('Stop existing command server first')
+            if 'move_group' not in node.get_node_names(): sys.exit('Start MoveIt in domain 71 first')
+            batch(root,mode,rows,node,pub,String,rclpy)
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+    print('Done:',root)
+if __name__=='__main__': main()
