@@ -1292,12 +1292,32 @@ private:
       std::ifstream input(path);
       if (!(input >> mode)) throw std::runtime_error("Cannot read UR3E_OBJECTIVE_FILE");
     }
-    if (mode != "A70" && mode != "BALANCED" && mode != "TCP")
-      throw std::invalid_argument("UR3E_OBJECTIVE: expected A70, BALANCED or TCP");
+    if (mode != "A70" && mode != "BALANCED" && mode != "TCP" && mode != "CUSTOM")
+      throw std::invalid_argument("UR3E_OBJECTIVE: expected A70, BALANCED, TCP or CUSTOM");
     return mode;
   }
 
-  static void scoreCandidates(std::vector<PadPlanCandidate>& candidates)
+  static std::array<double,4> weightsFor(const std::string& mode)
+  {
+    if (mode == "TCP") return {1.,0.,0.,0.};
+    if (mode == "A70") return {.1,.1,.1,.7};
+    if (mode == "BALANCED") return {.25,.25,.25,.25};
+    const char* raw = std::getenv("UR3E_CUSTOM_WEIGHTS");
+    std::istringstream input(raw ? raw : "");
+    std::array<double,4> w{};
+    double sum = 0.;
+    for (auto& value : w) {
+      if (!(input >> value) || !std::isfinite(value) || value < 0.)
+        throw std::invalid_argument("Invalid UR3E_CUSTOM_WEIGHTS");
+      sum += value;
+    }
+    std::string extra;
+    if ((input >> extra) || std::abs(sum - 1.) > 1e-9)
+      throw std::invalid_argument("Expected four normalized weights");
+    return w;
+  }
+
+  static void scoreCandidates(std::vector<PadPlanCandidate>& candidates, const std::array<double,4>& w)
   {
     if (candidates.empty()) return;
 
@@ -1316,10 +1336,6 @@ private:
       return span > 1e-9 ? (value - range.first) / span : 0.0;
     };
 
-    const auto mode = objective();
-    const double other = mode == "A70" ? 0.10 : (mode == "BALANCED" ? 0.25 : 0.0);
-    const double tcp = mode == "TCP" ? 1.0 : other;
-    const double accel = mode == "A70" ? 0.70 : other;
     const auto tcp_length_range = range_for([](const auto& c) { return c.tcp_length; });
     const auto joint_length_range = range_for([](const auto& c) { return c.joint_length; });
     const auto duration_range = range_for([](const auto& c) { return c.duration; });
@@ -1329,10 +1345,10 @@ private:
       // Rank all feasible candidates using the weighted normalized objective.
       // Lower scores indicate a preferred trade-off among the path metrics.
       candidate.score =
-          tcp * normalized(candidate.tcp_length, tcp_length_range) +
-          other * normalized(candidate.joint_length, joint_length_range) + 
-          other * normalized(candidate.duration, duration_range) +
-          accel * normalized(candidate.smoothness, smoothness_range);
+          w[0] * normalized(candidate.tcp_length, tcp_length_range) +
+          w[1] * normalized(candidate.joint_length, joint_length_range) + 
+          w[2] * normalized(candidate.duration, duration_range) +
+          w[3] * normalized(candidate.smoothness, smoothness_range);
       
     } 
   } 
@@ -1803,7 +1819,9 @@ private:
     if (candidates.empty())
       throw std::runtime_error("No complete solder approach/contact plan; see SOLDER PAD SEARCH");
 
-    scoreCandidates(candidates);
+    const auto trial_mode = objective();
+    const auto trial_weights = weightsFor(trial_mode);
+    scoreCandidates(candidates, trial_weights);
     std::stable_sort(candidates.begin(), candidates.end(),
                      [](const auto& a, const auto& b) {
                        if (a.score != b.score) return a.score < b.score;
@@ -1824,7 +1842,7 @@ private:
     const Transform above = best.above;
     RCLCPP_INFO(node_->get_logger(),
                 "TRIAL_PLAN mode=%s component=%d pad=%zu tcp_m=%.12g joint_rad=%.12g duration_s=%.12g smoothness=%.12g score=%.12g",
-                objective().c_str(), component, pad + 1, best.tcp_length, best.joint_length,
+                trial_mode.c_str(), component, pad + 1, best.tcp_length, best.joint_length,
                 best.duration, best.smoothness, best.score);
     publishSelectedPath(group, best, component, pad, circular_seam);
     RCLCPP_INFO(node_->get_logger(),
