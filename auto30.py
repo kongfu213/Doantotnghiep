@@ -2,6 +2,7 @@
 import csv, os, re, signal, statistics, subprocess, sys, time, math
 from pathlib import Path
 
+WEIGHTS = {}
 MODES = ('A70', 'BALANCED', 'TCP')
 METRICS = 'tcp_m joint_rad duration_s smoothness score rmse_mm max_error_mm tracking_rmse_mm command_rmse_mm max_left_mm max_right_mm sampled_travel_mm length_delta_mm'.split()
 
@@ -29,7 +30,7 @@ def collect(folder, mode, run, success, log):
             d['length_delta_mm']=float(d['sampled_travel_mm'])-float(d['expected_mm'])
         valid = (success and len(plans)==len(steps)==1 and d.get('execution_success')=='1'
                  and d.get('data_valid')=='1' and all(math.isfinite(float(d.get(k,'nan'))) for k in METRICS))
-        yield dict(mode=mode,run=run,command_ok=int(success),valid=int(valid),
+        yield dict(mode=mode,run=run,**WEIGHTS,command_ok=int(success),valid=int(valid),
                    max_step_mm=steps[0] if steps else '', **dict(d,pad=pad))
 
 def save(root, rows):
@@ -40,7 +41,7 @@ def save(root, rows):
             group=[r for r in rows if r['mode']==mode and r['pad']==pad]
             if not group: continue
             good=[r for r in group if r['valid']]
-            row=dict(mode=mode,pad=pad,attempts=len(group),valid=len(good),valid_pct=100*len(good)/len(group))
+            row=dict(mode=mode,pad=pad,**WEIGHTS,attempts=len(group),valid=len(good),valid_pct=100*len(good)/len(group))
             for k in METRICS:
                 values=[float(r[k]) for r in good]
                 row[k+'_mean']=statistics.mean(values) if values else ''
@@ -52,8 +53,8 @@ def save(root, rows):
 def resume_rows(source):
     with (source/'pads.csv').open(newline='') as f:
         rows=list(csv.DictReader(f))
-    if not rows or len(rows)%2 or len(rows)>=60:
-        raise ValueError('Expected 1-29 completed attempts')
+    if not rows or len(rows)%2 or len(rows)>=20*len(MODES):
+        raise ValueError('No resumable attempts or batch already complete')
     for n,r in enumerate(rows):
         mode,i,pad=MODES[n//20],n//2%10+1,str(n%2+1)
         trial=source/mode/f'run_{i:02}'
@@ -80,6 +81,8 @@ def batch(root,rows,node,pub,String,rclpy):
     config=root/'objective.txt'
     log=root/(f'resume_{time.time_ns()}.log' if rows else 'server.log')
     env=dict(os.environ,UR3E_OBJECTIVE_FILE=str(config),UR3E_SIM_PROFILE='baseline',RCUTILS_COLORIZED_OUTPUT='0')
+    if WEIGHTS:
+        env['UR3E_CUSTOM_WEIGHTS']=' '.join(map(str,WEIGHTS.values()))
     with log.open('w') as out,log.open() as stream:
         process=subprocess.Popen(['ros2','launch','ur_onrobot_mtc','pcb_solder.launch.py',
             'execute:=true','pcb_lift:=0.04','measure_weld_error:=true','weld_error_output_dir:='+str(folder)],
@@ -109,7 +112,7 @@ def batch(root,rows,node,pub,String,rclpy):
             wait(lambda s:'PCB SOLDER SCENE V3 READY' in s and 'READY: run' in s
                  and pub.get_subscription_count()==1,120)
             start=len(rows)//2
-            for index in range(start,30):
+            for index in range(start,10*len(MODES)):
                 mode = MODES[index//10]
                 i = index%10+1
                 if i==1 or index==start:
@@ -183,12 +186,32 @@ def preflight(node, rclpy):
             action.destroy()
     print('Fake hardware and 4 controllers ready', flush=True)
 
+def normalize(values):
+    total=sum(values)
+    if not math.isfinite(total) or total<=0 or min(values)<0:
+        raise ValueError('Use finite nonnegative weights with a positive sum')
+    return dict(zip(('wG','wq','wT','wA'),(x/total for x in values)))
+
 def main():
+    global MODES, WEIGHTS
     import argparse, shutil
     parser=argparse.ArgumentParser()
     parser.add_argument('--fake',action='store_true')
     parser.add_argument('--resume',type=Path,help='Prior batch folder. Restart fake control and MoveIt first.')
+    parser.add_argument('--weights',nargs=4,type=float,metavar=('G','q','T','A'),
+                        help='Run only 10 attempts with these relative weights')
     args=parser.parse_args()
+    if args.resume:
+        if args.weights: parser.error('Resume uses saved weights. Omit --weights.')
+        saved=args.resume/'weights.txt'
+        if saved.exists():
+            args.weights=list(map(float,saved.read_text().split()))
+            if len(args.weights)!=4: parser.error('Invalid saved weights')
+    if args.weights:
+        try: WEIGHTS=normalize(args.weights)
+        except ValueError as exc: parser.error(str(exc))
+        MODES=('CUSTOM',)
+        print('10 attempts:',WEIGHTS,flush=True)
     if not args.fake:
         sys.exit('Use --fake only on a dedicated simulation graph')
     import rclpy
@@ -196,7 +219,8 @@ def main():
     rclpy.init(args=[])
     node=rclpy.create_node('solder_trials')
     pub=node.create_publisher(String,'/robot_command',10)
-    root=Path.home()/time.strftime('solder30_%Y%m%d_%H%M%S')
+    prefix='solder10_' if WEIGHTS else 'solder30_'
+    root=Path.home()/time.strftime(prefix+'%Y%m%d_%H%M%S')
     rows=resume_rows(args.resume) if args.resume else []
     try:
         time.sleep(3)
@@ -208,6 +232,8 @@ def main():
             archive_interrupted(root,rows)
         else:
             root.mkdir()
+        if WEIGHTS:
+            (root/'weights.txt').write_text(' '.join(map(str,args.weights))+'\n')
         print(root,flush=True)
         batch(root,rows,node,pub,String,rclpy)
     finally:
