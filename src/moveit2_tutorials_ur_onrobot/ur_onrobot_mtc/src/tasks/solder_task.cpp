@@ -924,7 +924,7 @@ private:
       if (targets.size()<2) return false;
       // Plan descent to the FIRST contact separately from the weld waypoints,
       // preserving their exact semantic boundary. Each leg checks collisions.
-      // Join both legs and retime once; execution remains ONE controller goal.
+      // Straight seams stop at contact. Both legs still use one controller goal.
       Group::Plan descent, weld;
       if (!planCartesian(group, std::vector<Transform>{targets.front()}, start, descent, log_incomplete))
         return false;
@@ -943,21 +943,46 @@ private:
       seam.setRobotTrajectoryMsg(down.getLastWayPoint(), weld.trajectory_);
       if (seam.getWayPointCount()<2) return false;
       robot_trajectory::RobotTrajectory combined(group.getRobotModel(), group.getName());
-      for (std::size_t i=0;i<down.getWayPointCount();++i)
-        combined.addSuffixWayPoint(down.getWayPoint(i),0.0);
-      const std::size_t boundary=combined.getWayPointCount()-1;
-      // The first weld point is the shared end of descent, so append it once.
+      const std::size_t boundary=down.getWayPointCount()-1;
+      trajectory_processing::IterativeParabolicTimeParameterization timing;
       if (line) {
-        if (!tool || !appendLine(group,scene,targets.front(),targets.back(),step,combined))
+        // The descent already has its own timing. Do not carry its terminal
+        // derivatives into the IK stations or blend the corner during retiming.
+        if (!tool) return false;
+        auto contact_msg = descent.trajectory_;
+        auto& contact_points = contact_msg.joint_trajectory.points;
+        if (contact_points.size() != boundary + 1) return false;
+        const auto joint_count = contact_msg.joint_trajectory.joint_names.size();
+        if (!joint_count) return false;
+        contact_points.back().velocities.assign(joint_count, 0.0);
+        contact_points.back().accelerations.assign(joint_count, 0.0);
+        combined.setRobotTrajectoryMsg(start, contact_msg);
+        robot_trajectory::RobotTrajectory horizontal(group.getRobotModel(), group.getName());
+        horizontal.addSuffixWayPoint(combined.getLastWayPoint(), 0.0);
+        if (!appendLine(group, scene, targets.front(), targets.back(), step, horizontal))
           return false;
+        if (!timing.computeTimeStamps(horizontal, slow ? 0.05 : 0.10, slow ? 0.025 : 0.10))
+          return false;
+        for (std::size_t i=1; i<horizontal.getWayPointCount(); ++i) {
+          const double dt = horizontal.getWayPointDurationFromPrevious(i);
+          if (!std::isfinite(dt) || dt <= 0.0) return false;
+          combined.addSuffixWayPoint(horizontal.getWayPoint(i), dt);
+        }
       } else {
+        for (std::size_t i=0;i<down.getWayPointCount();++i)
+          combined.addSuffixWayPoint(down.getWayPoint(i),0.0);
         for (std::size_t i=1;i<seam.getWayPointCount();++i)
           combined.addSuffixWayPoint(seam.getWayPoint(i),0.0);
+        if (!timing.computeTimeStamps(combined, 0.10, 0.10)) return false;
       }
-      trajectory_processing::IterativeParabolicTimeParameterization timing;
-      if (!timing.computeTimeStamps(combined, slow ? 0.05 : 0.10, slow ? 0.025 : 0.10)) return false;
       moveit::core::robotStateToRobotStateMsg(start,result.start_state_);
       combined.getRobotTrajectoryMsg(result.trajectory_);
+      if (line) {
+        auto& jt = result.trajectory_.joint_trajectory;
+        if (boundary >= jt.points.size()) return false;
+        jt.points[boundary].velocities.assign(jt.joint_names.size(), 0.0);
+        jt.points[boundary].accelerations.assign(jt.joint_names.size(), 0.0);
+      }
       std::vector<double> times;
       for (const auto& waypoint:result.trajectory_.joint_trajectory.points)
         times.push_back(waypoint.time_from_start.sec + 1e-9*waypoint.time_from_start.nanosec);
@@ -1858,7 +1883,7 @@ private:
       const auto mode = weldTestProfile();
       const auto count = best.descent.trajectory_.joint_trajectory.points.size();
       RCLCPP_INFO(node_->get_logger(),
-                  "UR3E_AB profile=%s pad=%zu weld_knots=%zu boundary=%zu max_tcp_step_mm=%.6f limit_mm=%.3f",
+                  "UR3E_AB profile=%s pad=%zu weld_knots=%zu boundary=%zu max_tcp_step_mm=%.6f limit_mm=%.3f z_stop=1",
                   mode.c_str(), static_cast<std::size_t>(pad + 1),
                   count > best.seam_start_index ? count - best.seam_start_index : 0u,
                   static_cast<std::size_t>(best.seam_start_index),
