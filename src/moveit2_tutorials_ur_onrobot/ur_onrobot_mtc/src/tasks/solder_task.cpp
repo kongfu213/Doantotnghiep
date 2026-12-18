@@ -1,3 +1,4 @@
+#include <fstream>
 #include "ur_onrobot_mtc/tasks/solder_task.hpp"
 #include "ur_onrobot_mtc/pcb_geometry.hpp"
 #include "ur_onrobot_mtc/solder_error_monitor.hpp"
@@ -1283,6 +1284,19 @@ private:
     return smoothness;
   }
 
+  static std::string objective()
+  {
+    const char* env = std::getenv("UR3E_OBJECTIVE");
+    std::string mode = env ? env : "TCP";
+    if (const char* path = std::getenv("UR3E_OBJECTIVE_FILE")) {
+      std::ifstream input(path);
+      if (!(input >> mode)) throw std::runtime_error("Cannot read UR3E_OBJECTIVE_FILE");
+    }
+    if (mode != "A70" && mode != "BALANCED" && mode != "TCP")
+      throw std::invalid_argument("UR3E_OBJECTIVE: expected A70, BALANCED or TCP");
+    return mode;
+  }
+
   static void scoreCandidates(std::vector<PadPlanCandidate>& candidates)
   {
     if (candidates.empty()) return;
@@ -1302,6 +1316,10 @@ private:
       return span > 1e-9 ? (value - range.first) / span : 0.0;
     };
 
+    const auto mode = objective();
+    const double other = mode == "A70" ? 0.10 : (mode == "BALANCED" ? 0.25 : 0.0);
+    const double tcp = mode == "TCP" ? 1.0 : other;
+    const double accel = mode == "A70" ? 0.70 : other;
     const auto tcp_length_range = range_for([](const auto& c) { return c.tcp_length; });
     const auto joint_length_range = range_for([](const auto& c) { return c.joint_length; });
     const auto duration_range = range_for([](const auto& c) { return c.duration; });
@@ -1311,10 +1329,10 @@ private:
       // Rank all feasible candidates using the weighted normalized objective.
       // Lower scores indicate a preferred trade-off among the path metrics.
       candidate.score =
-          1.0 * normalized(candidate.tcp_length, tcp_length_range) +
-          0.0 * normalized(candidate.joint_length, joint_length_range) + 
-          0.0 * normalized(candidate.duration, duration_range) +
-          0.0 * normalized(candidate.smoothness, smoothness_range);
+          tcp * normalized(candidate.tcp_length, tcp_length_range) +
+          other * normalized(candidate.joint_length, joint_length_range) + 
+          other * normalized(candidate.duration, duration_range) +
+          accel * normalized(candidate.smoothness, smoothness_range);
       
     } 
   } 
@@ -1804,6 +1822,10 @@ private:
 
     const auto& best = candidates.front();
     const Transform above = best.above;
+    RCLCPP_INFO(node_->get_logger(),
+                "TRIAL_PLAN mode=%s component=%d pad=%zu tcp_m=%.12g joint_rad=%.12g duration_s=%.12g smoothness=%.12g score=%.12g",
+                objective().c_str(), component, pad + 1, best.tcp_length, best.joint_length,
+                best.duration, best.smoothness, best.score);
     publishSelectedPath(group, best, component, pad, circular_seam);
     RCLCPP_INFO(node_->get_logger(),
                 "SOLDER %s SELECTED planner=%s tcp_length=%.3f score=%.4f tilt=%.0f roll=%d clearance=%.3f",
