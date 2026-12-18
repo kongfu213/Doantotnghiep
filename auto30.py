@@ -49,11 +49,26 @@ def save(root, rows):
             stats.append(row)
     write(root/'stats.csv',stats)
 
+def resume_rows(source):
+    with (source/'pads.csv').open(newline='') as f:
+        rows=list(csv.DictReader(f))
+    if not rows or len(rows)%2 or len(rows)>=60:
+        raise ValueError('Expected 1-29 completed attempts')
+    for n,r in enumerate(rows):
+        mode,i,pad=MODES[n//20],n//2%10+1,str(n%2+1)
+        trial=source/mode/f'run_{i:02}'
+        if (r['mode'],r['run'],r['pad'])!=(mode,str(i),pad) or not (trial/'trial.log').is_file():
+            raise ValueError('Incomplete or mismatched trial: '+str(trial))
+        if r['valid'] not in ('0','1'): raise ValueError('Invalid validity flag')
+        r['valid']=int(r['valid'])
+    if any((source/'incoming').glob('*.csv')): raise ValueError('Unprocessed CSV in incoming')
+    return rows
+
 def batch(root,rows,node,pub,String,rclpy):
     folder=root/'incoming'
-    folder.mkdir()
+    folder.mkdir(exist_ok=True)
     config=root/'objective.txt'
-    log=root/'server.log'
+    log=root/(f'resume_{time.time_ns()}.log' if rows else 'server.log')
     env=dict(os.environ,UR3E_OBJECTIVE_FILE=str(config),UR3E_SIM_PROFILE='baseline',RCUTILS_COLORIZED_OUTPUT='0')
     with log.open('w') as out,log.open() as stream:
         process=subprocess.Popen(['ros2','launch','ur_onrobot_mtc','pcb_solder.launch.py',
@@ -83,11 +98,12 @@ def batch(root,rows,node,pub,String,rclpy):
             print('Waiting for MoveIt PCB scene and command server...',flush=True)
             wait(lambda s:'PCB SOLDER SCENE V3 READY' in s and 'READY: run' in s
                  and pub.get_subscription_count()==1,120)
-            for index in range(30):
+            start=len(rows)//2
+            for index in range(start,30):
                 mode = MODES[index//10]
                 i = index%10+1
-                if i==1:
-                    (root/mode).mkdir()
+                if i==1 or index==start:
+                    (root/mode).mkdir(exist_ok=True)
                     config.write_text(mode+'\n')
                 print(mode,i,'/10',flush=True)
                 trial=root/mode/f'run_{i:02}'
@@ -100,8 +116,9 @@ def batch(root,rows,node,pub,String,rclpy):
                 save(root,rows)
                 print('Valid pads:',sum(r['valid'] for r in pair),flush=True)
                 if not ok:
-                    raise RuntimeError('Solder failed, stopped without reset: '+str(trial))
-                if any('tcp_m' not in r or r['max_step_mm']=='' or 'data_valid' not in r for r in pair):
+                    print('Failed attempt:',trial,flush=True)
+                    print('\n'.join(x for x in buf.splitlines() if 'SOLDER stopped' in x or '[ERROR]' in x)[-1200:],flush=True)
+                if ok and any('tcp_m' not in r or r['max_step_mm']=='' or 'data_valid' not in r for r in pair):
                     raise RuntimeError('Check build, profile and CSV: '+str(log))
                 reset_ok,reset_log=command('reset')
                 (trial/'reset.log').write_text(reset_log)
@@ -157,7 +174,12 @@ def preflight(node, rclpy):
     print('Fake hardware and 4 controllers ready', flush=True)
 
 def main():
-    if sys.argv[1:]!=['--fake']:
+    import argparse, shutil
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--fake',action='store_true')
+    parser.add_argument('--resume',type=Path,help='Prior batch folder. Restart fake control and MoveIt first.')
+    args=parser.parse_args()
+    if not args.fake:
         sys.exit('Use --fake only on a dedicated simulation graph')
     import rclpy
     from std_msgs.msg import String
@@ -165,14 +187,17 @@ def main():
     node=rclpy.create_node('solder_trials')
     pub=node.create_publisher(String,'/robot_command',10)
     root=Path.home()/time.strftime('solder30_%Y%m%d_%H%M%S')
-    root.mkdir()
-    print(root,flush=True)
-    rows=[]
+    rows=resume_rows(args.resume) if args.resume else []
     try:
         time.sleep(3)
         if pub.get_subscription_count(): sys.exit('Stop existing command server first')
         if 'move_group' not in node.get_node_names(): sys.exit('Start MoveIt in the same ROS domain first')
         preflight(node,rclpy)
+        if args.resume:
+            shutil.copytree(args.resume,root)
+        else:
+            root.mkdir()
+        print(root,flush=True)
         batch(root,rows,node,pub,String,rclpy)
     finally:
         node.destroy_node()
