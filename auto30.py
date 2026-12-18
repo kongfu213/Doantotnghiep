@@ -64,6 +64,16 @@ def resume_rows(source):
     if any((source/'incoming').glob('*.csv')): raise ValueError('Unprocessed CSV in incoming')
     return rows
 
+def archive_interrupted(root, rows):
+    # Only modify the newly copied batch. pads.csv defines completed attempts.
+    index = len(rows)//2
+    trial = root/MODES[index//10]/f'run_{index%10+1:02}'
+    if trial.exists():
+        dest = root/'interrupted'/f'{trial.parent.name}_{trial.name}_{time.time_ns()}'
+        dest.parent.mkdir(exist_ok=True)
+        trial.rename(dest)
+        print('Archived unfinished attempt:', dest, flush=True)
+
 def batch(root,rows,node,pub,String,rclpy):
     folder=root/'incoming'
     folder.mkdir(exist_ok=True)
@@ -195,6 +205,7 @@ def main():
         preflight(node,rclpy)
         if args.resume:
             shutil.copytree(args.resume,root)
+            archive_interrupted(root,rows)
         else:
             root.mkdir()
         print(root,flush=True)
